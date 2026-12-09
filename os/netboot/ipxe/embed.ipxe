@@ -1,0 +1,33 @@
+#!ipxe
+# PepperAi Stage 0 — Embedded iPXE Stub (<2MB)
+# Brings up Ethernet via DHCP, confirms online reachability, and chains
+# the live signed Stage 1 Pepper AI Harness over HTTPS.
+
+set pepper_boot_url ${pepper_boot_url:uristring}
+isset ${pepper_boot_url} || set pepper_boot_url https://boot.pepperai.org/api/v1/boot/pepper.ipxe
+
+echo ========================================================
+echo   PepperAi Console OS — Stage 0 Network Boot (iPXE)
+echo ========================================================
+echo Bringing up network interface...
+
+:retry_net
+dhcp || goto net_fail
+echo Online! IP: ${net0/ip}  Gateway: ${net0/gateway}  DNS: ${net0/dns}
+echo Fetching live Pepper AI Harness boot manifest...
+chain --autofree ${pepper_boot_url}?mac=${net0/mac:hexhyp}&arch=${buildarch} || goto chain_fail
+
+:net_fail
+echo [PepperAi] No Ethernet link detected.
+echo For Wi-Fi laptops, boot using the Pepper Seed (~40MB) USB/EFI image.
+echo Retrying DHCP in 5 seconds (Ctrl-C for iPXE shell)...
+sleep 5
+goto retry_net
+
+:chain_fail
+echo [PepperAi] Could not reach ${pepper_boot_url}.
+echo Press any key to enter custom Control Plane URL, or wait 5s to retry...
+prompt --timeout 5000 --key 0x20 || goto retry_net
+echo -n Enter Control Plane boot URL (e.g. http://192.168.1.10:4321/api/v1/boot/pepper.ipxe):
+read pepper_boot_url
+goto retry_net

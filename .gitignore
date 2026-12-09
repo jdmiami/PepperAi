@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+build/
+*.tsbuildinfo
+packages/harness-daemon/target/
+
+# OS & Netboot build artifacts
+os/netboot/out/
+*.iso
+*.img
+*.squashfs
+*.efi
+
+# Environment & local state
+.env
+.env.local
+apps/control-plane/data/state.json
+*.log
+
+# Editor & OS clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

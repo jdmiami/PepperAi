@@ -1,0 +1,28 @@
+# Builds reproducible <2MB PepperAi Stage 0 iPXE artifacts:
+#   /out/pepper-ipxe.efi  (UEFI x86_64)
+#   /out/pepper-ipxe.iso  (BIOS + UEFI bootable ISO/USB image)
+FROM debian:bookworm-slim AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git build-essential liblzma-dev genisoimage isolinux syslinux-common mtools dosfstools ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+RUN git clone --depth 1 https://github.com/ipxe/ipxe.git
+
+COPY embed.ipxe /src/ipxe/src/embed.ipxe
+
+# Enable HTTPS, PING, CONSOLE_CMD, and modern NIC drivers in iPXE config
+RUN printf '#define DOWNLOAD_PROTO_HTTPS\n#define PING_CMD\n#define CONSOLE_CMD\n#define PARAM_CMD\n' \
+    > /src/ipxe/src/config/local/general.h
+
+WORKDIR /src/ipxe/src
+RUN make -j"$(nproc)" bin-x86_64-efi/ipxe.efi EMBED=embed.ipxe && \
+    make -j"$(nproc)" bin/ipxe.iso EMBED=embed.ipxe
+
+RUN mkdir -p /out && \
+    cp bin-x86_64-efi/ipxe.efi /out/pepper-ipxe.efi && \
+    cp bin/ipxe.iso /out/pepper-ipxe.iso
+
+FROM scratch AS export
+COPY --from=builder /out/ /

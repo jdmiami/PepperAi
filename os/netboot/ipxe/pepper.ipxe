@@ -1,0 +1,11 @@
+#!ipxe
+# PepperAi Cloud-Served Stage 1 Netboot Script
+# Served dynamically by the Control Plane at /api/v1/boot/pepper.ipxe
+
+set base_url http://10.0.2.2:4321/api/v1/boot
+isset ${pepper_base_url} && set base_url ${pepper_base_url}
+
+echo [PepperAi] Loading Stage 1 Pepper AI Harness into RAM...
+kernel ${base_url}/vmlinuz-pepper initrd=initramfs-stage1.img quiet splash loglevel=3 pepper.control_plane=${base_url} pepper.mode=ipxe-ethernet
+initrd ${base_url}/initramfs-stage1.img
+boot

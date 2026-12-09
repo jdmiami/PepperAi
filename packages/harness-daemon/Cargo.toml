@@ -1,0 +1,12 @@
+[package]
+name = "pepper-harnessd"
+version = "0.1.0"
+edition = "2021"
+description = "PepperAi Stage 1 Thin-Client Local Harness Daemon — online detection, hardware probe, SHA-256 RAM module hydration, and dual-protocol stream launcher"
+license = "MIT"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

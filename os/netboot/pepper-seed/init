@@ -1,0 +1,90 @@
+#!/bin/sh
+# PepperAi Stage 0 — "Pepper Seed" Micro-Kernel Init (~40MB EFI/USB Stub)
+# Goal: Boot barely enough Linux (Ethernet + modern Wi-Fi 6/6E/7 + KMS display)
+#       -> verify online -> stream signed Stage 1 Pepper AI Harness into tmpfs RAM
+#       -> switch_root straight into Cage/Wayland Console Login!
+
+set -eu
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /run/pepper /mnt/stage1 /mnt/overlay /mnt/newroot
+mount -t tmpfs -o size=75% tmpfs /run/pepper
+
+PEPPER_CONTROL_PLANE="http://10.0.2.2:4321"
+for arg in $(cat /proc/cmdline); do
+  case "$arg" in
+    pepper.control_plane=*)
+      PEPPER_CONTROL_PLANE="${arg#pepper.control_plane=}"
+      ;;
+  esac
+done
+
+echo ""
+echo "===================================================="
+echo "  PepperAi Seed — Stage 0 Online Boot"
+echo "  Control Plane: ${PEPPER_CONTROL_PLANE}"
+echo "===================================================="
+
+# 1. Load network & display kernel modules
+modprobe -a iwlwifi rtw89_pci ath11k_pci r8169 e1000e virtio_net drm_kms_helper 2>/dev/null || true
+
+# 2. Bring up Ethernet first; fall back to Wi-Fi joiner if no wired link
+ONLINE=0
+for iface in /sys/class/net/e*; do
+  [ -e "$iface" ] || continue
+  DEV="$(basename "$iface")"
+  ip link set "$DEV" up || true
+  if udhcpc -n -q -t 4 -i "$DEV" 2>/dev/null; then
+    ONLINE=1
+    echo "[PepperSeed] Ethernet online via $DEV"
+    break
+  fi
+done
+
+if [ "$ONLINE" -eq 0 ] && [ -x /usr/local/bin/wifi-setup.sh ]; then
+  echo "[PepperSeed] No wired Ethernet; launching Wi-Fi setup..."
+  /usr/local/bin/wifi-setup.sh && ONLINE=1 || true
+fi
+
+# 3. Online connectivity probe -> fetch live Stage 1 Boot Manifest
+MANIFEST_URL="${PEPPER_CONTROL_PLANE}/api/v1/boot/manifest"
+echo "[PepperSeed] Verifying online status at ${MANIFEST_URL}..."
+ATTEMPTS=0
+until curl -fsSL --connect-timeout 3 "$MANIFEST_URL" -o /run/pepper/boot-manifest.json; do
+  ATTEMPTS=$((ATTEMPTS + 1))
+  echo "[PepperSeed] Waiting for internet connection (attempt ${ATTEMPTS})..."
+  sleep 2
+done
+
+STAGE1_URL="$(jq -r '.stage1.harnessSquashfsUrl' /run/pepper/boot-manifest.json)"
+STAGE1_SHA="$(jq -r '.stage1.harnessSha256' /run/pepper/boot-manifest.json)"
+
+echo "[PepperSeed] Online! Streaming Stage 1 Pepper AI Harness into RAM..."
+curl -fL --progress-bar "$STAGE1_URL" -o /run/pepper/stage1-harness.squashfs
+
+# 4. Verify cryptographic SHA-256 integrity before booting into RAM
+if [ -n "$STAGE1_SHA" ] && [ "$STAGE1_SHA" != "null" ]; then
+  ACTUAL_SHA="$(sha256sum /run/pepper/stage1-harness.squashfs | awk '{print $1}')"
+  if [ "$ACTUAL_SHA" != "$STAGE1_SHA" ]; then
+    echo "[PepperSeed] ERROR: Stage 1 checksum mismatch! Expected $STAGE1_SHA got $ACTUAL_SHA"
+    exec /bin/sh
+  fi
+  echo "[PepperSeed] SHA-256 verified."
+fi
+
+# 5. Mount Stage 1 squashfs + writable tmpfs overlay and switch_root to Cage/Wayland Login
+mkdir -p /run/pepper/upper /run/pepper/work /run/pepper/modules
+mount -t squashfs -o loop,ro /run/pepper/stage1-harness.squashfs /mnt/stage1
+mount -t overlay overlay \
+  -o lowerdir=/mnt/stage1,upperdir=/run/pepper/upper,workdir=/run/pepper/work \
+  /mnt/newroot
+
+mkdir -p /mnt/newroot/run/pepper
+mount --move /run/pepper /mnt/newroot/run/pepper
+
+echo "[PepperSeed] Launching Stage 1 Pepper AI Harness (straight to login)..."
+exec switch_root /mnt/newroot /sbin/init
