@@ -220,13 +220,13 @@ for fw in ath10k/QCA9377 rtlwifi rtl_nic radeon regulatory.db regulatory.db.p7s;
   fi
 done
 
-# Regenerate clean modules.dep / modules.alias for the resolved module tree
-export PATH="/usr/sbin:/sbin:${PATH}"
-if command -v depmod >/dev/null 2>&1; then
-  depmod -b "$SEED_INIT" "$KVER"
-else
-  cp -a "${MOD_SRC}"/modules.dep* "${MOD_SRC}"/modules.alias* "${MOD_DST}/" 2>/dev/null || true
-fi
+# Preserve Alpine's native module index files directly (avoids Debian/Ubuntu usrmerge depmod looking in /usr/lib/modules!)
+cp -a \
+  "${MOD_SRC}"/modules.dep* \
+  "${MOD_SRC}"/modules.alias* \
+  "${MOD_SRC}"/modules.symbols* \
+  "${MOD_SRC}"/modules.softdep \
+  "${MOD_DST}/" 2>/dev/null || true
 
 # Install Stage 0 scripts
 cp "${SCRIPT_DIR}/pepper-seed/init" "${SEED_INIT}/init"
