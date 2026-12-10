@@ -1,68 +1,107 @@
 #!/bin/sh
-# PepperAi Stage 0 — "Pepper Seed" Micro-Kernel Init (~40MB EFI/USB Stub)
-# Goal: Boot barely enough Linux (Ethernet + Wi-Fi + KMS GPU + Audio + Gamepad)
-#       -> configure zram (for 4GB thin clients like Lenovo IdeaPad 110 80TJ)
-#       -> verify online -> stream signed Stage 1 Pepper AI Harness into tmpfs RAM
-#       -> switch_root straight into Cage/Wayland Console Login (zero HDD usage!)
-
-set -eu
+# PepperAi Stage 0 — "Pepper Seed" Micro-Kernel Init (UEFI USB / Netboot Stub)
+# Target: Any x86_64 PC including Lenovo IdeaPad 110-15ACL (80TJ: A6-7310, 4GB RAM)
+# Flow:
+#   1. Mount proc/sys/dev/tmpfs & enable 1.5GB zstd zram on <=4GB RAM systems
+#   2. Load storage, Wi-Fi (QCA9377/RTL8821AE/Intel), Ethernet, AMD/Intel GPU & gamepad drivers
+#   3. Read optional pepper-config.env & pepper-wifi.conf from PEPPERSEED FAT32 USB partition
+#   4. Bring up Ethernet or Wi-Fi -> probe Control Plane online
+#   5. Stream Stage 1 Pepper AI Harness squashfs into tmpfs RAM -> verify SHA-256 -> switch_root!
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
-mount -t devtmpfs devtmpfs /dev
-mkdir -p /run/pepper /mnt/stage1 /mnt/overlay /mnt/newroot
-# Cap tmpfs at 50% RAM so 4GB laptops (~3.4GB usable after APU VRAM) keep ample headroom
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+hostname pepperai-thin 2>/dev/null || true
+mkdir -p /run/pepper /mnt/seed /mnt/stage1 /mnt/newroot /etc
+# Cap tmpfs at 50% RAM so 4GB laptops (~3.4GB usable after APU VRAM) keep ample decode headroom
 mount -t tmpfs -o size=50% tmpfs /run/pepper
 
 PEPPER_CONTROL_PLANE="http://10.0.2.2:4321"
+PEPPER_MODE="pepper-seed-wifi"
+PEPPER_SELFTEST="0"
+
+# shellcheck disable=SC2013
 for arg in $(cat /proc/cmdline); do
   case "$arg" in
-    pepper.control_plane=*)
-      PEPPER_CONTROL_PLANE="${arg#pepper.control_plane=}"
-      ;;
+    pepper.control_plane=*) PEPPER_CONTROL_PLANE="${arg#pepper.control_plane=}" ;;
+    pepper.mode=*) PEPPER_MODE="${arg#pepper.mode=}" ;;
+    pepper.selftest=1) PEPPER_SELFTEST="1" ;;
   esac
 done
 
 echo ""
-echo "===================================================="
-echo "  PepperAi Seed — Stage 0 Online Boot"
-echo "  Control Plane: ${PEPPER_CONTROL_PLANE}"
-echo "===================================================="
+echo "=========================================================="
+echo "  PepperAi Seed — Stage 0 Online Thin-Client Boot"
+echo "  Zero Local OS Bloat • 100% RAM-Resident Boot"
+echo "=========================================================="
 
-# 0. Enable compressed zram swap on <=4GB RAM systems (keeps slow 5400rpm HDDs 100% idle!)
-MEM_KB="$(awk '/MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 4194304)"
-if [ "$MEM_KB" -le 4500000 ]; then
-  modprobe zram 2>/dev/null || true
-  if [ -e /sys/block/zram0/disksize ]; then
-    echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null || true
-    echo 1536M > /sys/block/zram0/disksize
-    mkswap /dev/zram0 >/dev/null 2>&1 && swapon -p 100 /dev/zram0 2>/dev/null || true
-    echo "[PepperSeed] Enabled 1.5GB zstd zram for 4GB RAM thin-client profile"
-  fi
+# 1. Load essential kernel modules (af_packet for DHCP, USB, filesystems, zram, Lenovo 80TJ Wi-Fi/LAN/GPU)
+for mod in \
+  af_packet zram loop squashfs overlay vfat nls_cp437 nls_iso8859-1 \
+  xhci-pci ehci-pci usb-storage uas sd_mod virtio_blk virtio_pci \
+  virtio_net r8169 e1000 e1000e \
+  ath10k_pci rtl8821ae iwlwifi rtw89_pci ath11k_pci \
+  drm_kms_helper radeon virtio-gpu \
+  snd_hda_intel btusb hid_generic usbhid xpad; do
+  modprobe "$mod" 2>/dev/null || true
+done
+
+if grep -q 'amdgpu.cik_support=1' /proc/cmdline; then
+  modprobe amdgpu 2>/dev/null || true
 fi
 
-# 1. Load network, graphics, audio & controller kernel modules
-# Includes Lenovo IdeaPad 110-15ACL (80TJ) chipsets:
-#   Wi-Fi:    ath10k_pci (Qualcomm QCA9377), rtl8821ae (Realtek RTL8821AE)
-#   Modern:   iwlwifi, rtw89_pci, ath11k_pci
-#   Ethernet: r8169 (Realtek RTL8101/8106E 10/100 & RTL8111), e1000e, virtio_net
-#   GPU/VAAPI: radeon (AMD Carrizo-L/Mullins UVD 4.2), amdgpu, i915, drm_kms_helper
-#   Audio/BT/Pad: snd_hda_intel (Realtek ALC235), btusb, hid_generic, xpad
-modprobe -a \
-  ath10k_pci rtl8821ae iwlwifi rtw89_pci ath11k_pci \
-  r8169 e1000e virtio_net \
-  drm_kms_helper radeon amdgpu i915 \
-  snd_hda_intel btusb hid_generic xpad 2>/dev/null || true
+# Give USB / PCI devices a brief moment to settle
+sleep 1
 
-# 2. Bring up Ethernet first; fall back to Wi-Fi joiner if no wired link
+# 2. Enable compressed zstd zram swap on <=4GB RAM systems (keeps slow 5400rpm HDD 100% idle!)
+MEM_KB="$(awk '/MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 4194304)"
+if [ "$MEM_KB" -le 4500000 ] && [ -e /sys/block/zram0/disksize ]; then
+  echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+  echo 1536M > /sys/block/zram0/disksize 2>/dev/null || true
+  if mkswap /dev/zram0 >/dev/null 2>&1; then
+    swapon -p 100 /dev/zram0 2>/dev/null || true
+  fi
+  echo "[PepperSeed] Enabled 1.5GB zstd zram for 4GB RAM profile (internal HDD stays untouched)"
+fi
+
+# 3. Read optional user-editable config from PEPPERSEED FAT32 USB partition
+for dev in /dev/sd*1 /dev/vd*1 /dev/nvme*p1 /dev/mmcblk*p1 /dev/sda /dev/vda; do
+  [ -b "$dev" ] || continue
+  if mount -t vfat -o ro "$dev" /mnt/seed 2>/dev/null; then
+    if [ -f /mnt/seed/pepper-config.env ]; then
+      echo "[PepperSeed] Loaded pepper-config.env from $dev"
+      cp /mnt/seed/pepper-config.env /run/pepper/pepper-config.env
+      # shellcheck disable=SC1091
+      . /mnt/seed/pepper-config.env
+    fi
+    if [ -f /mnt/seed/pepper-wifi.conf ]; then
+      cp /mnt/seed/pepper-wifi.conf /run/pepper/pepper-wifi.conf
+      echo "[PepperSeed] Found pre-configured Wi-Fi credentials on $dev"
+    fi
+    umount /mnt/seed 2>/dev/null || true
+    break
+  fi
+done
+
+# Persist resolved runtime config for Stage 1 after switch_root
+{
+  echo "PEPPER_CONTROL_PLANE='${PEPPER_CONTROL_PLANE}'"
+  echo "PEPPER_MODE='${PEPPER_MODE}'"
+  echo "PEPPER_SELFTEST='${PEPPER_SELFTEST}'"
+} > /run/pepper/runtime.env
+
+echo "[PepperSeed] Control Plane: ${PEPPER_CONTROL_PLANE}"
+
+# 4. Bring up Ethernet first; fall back to Wi-Fi joiner if no wired link
+ip link set lo up 2>/dev/null || true
 ONLINE=0
 for iface in /sys/class/net/e*; do
   [ -e "$iface" ] || continue
   DEV="$(basename "$iface")"
-  ip link set "$DEV" up || true
-  if udhcpc -n -q -t 4 -i "$DEV" 2>/dev/null; then
+  ip link set "$DEV" up 2>/dev/null || true
+  if udhcpc -n -q -t 5 -i "$DEV" -s /usr/share/udhcpc/default.script 2>/dev/null; then
     ONLINE=1
     echo "[PepperSeed] Ethernet online via $DEV"
     break
@@ -70,45 +109,51 @@ for iface in /sys/class/net/e*; do
 done
 
 if [ "$ONLINE" -eq 0 ] && [ -x /usr/local/bin/wifi-setup.sh ]; then
-  echo "[PepperSeed] No wired Ethernet; launching Wi-Fi setup..."
-  /usr/local/bin/wifi-setup.sh && ONLINE=1 || true
+  echo "[PepperSeed] No wired Ethernet link; starting Wi-Fi setup..."
+  if /usr/local/bin/wifi-setup.sh; then
+    ONLINE=1
+  fi
 fi
 
-# 3. Online connectivity probe -> fetch live Stage 1 Boot Manifest
-MANIFEST_URL="${PEPPER_CONTROL_PLANE}/api/v1/boot/manifest"
-echo "[PepperSeed] Verifying online status at ${MANIFEST_URL}..."
+# 5. Online connectivity probe -> fetch signed Stage 1 Boot Manifest
+MANIFEST_URL="${PEPPER_CONTROL_PLANE}/api/v1/boot/manifest?deviceId=pepper-seed-$(hostname 2>/dev/null || echo thin)"
+echo "[PepperSeed] Probing online status at ${MANIFEST_URL}..."
 ATTEMPTS=0
-until curl -fsSL --connect-timeout 3 "$MANIFEST_URL" -o /run/pepper/boot-manifest.json; do
+until curl -fsSL --connect-timeout 4 "$MANIFEST_URL" -o /run/pepper/boot-manifest.json; do
   ATTEMPTS=$((ATTEMPTS + 1))
-  echo "[PepperSeed] Waiting for internet connection (attempt ${ATTEMPTS})..."
+  echo "[PepperSeed] Waiting for online connection (attempt ${ATTEMPTS})..."
+  if [ "$PEPPER_SELFTEST" = "1" ] && [ "$ATTEMPTS" -ge 8 ]; then
+    echo "[PEPPERAI_SELFTEST_FAILED] Could not reach ${MANIFEST_URL}"
+    poweroff -f
+  fi
   sleep 2
 done
 
 STAGE1_URL="$(jq -r '.stage1.harnessSquashfsUrl' /run/pepper/boot-manifest.json)"
 STAGE1_SHA="$(jq -r '.stage1.harnessSha256' /run/pepper/boot-manifest.json)"
+echo "[PepperSeed] Online! Streaming Stage 1 Pepper AI Harness from ${STAGE1_URL}..."
+curl -fSL "$STAGE1_URL" -o /run/pepper/stage1-harness.squashfs
 
-echo "[PepperSeed] Online! Streaming Stage 1 Pepper AI Harness into RAM..."
-curl -fL --progress-bar "$STAGE1_URL" -o /run/pepper/stage1-harness.squashfs
-
-# 4. Verify cryptographic SHA-256 integrity before booting into RAM
+# 6. Cryptographic SHA-256 verification before mounting in RAM
 if [ -n "$STAGE1_SHA" ] && [ "$STAGE1_SHA" != "null" ]; then
   ACTUAL_SHA="$(sha256sum /run/pepper/stage1-harness.squashfs | awk '{print $1}')"
   if [ "$ACTUAL_SHA" != "$STAGE1_SHA" ]; then
-    echo "[PepperSeed] ERROR: Stage 1 checksum mismatch! Expected $STAGE1_SHA got $ACTUAL_SHA"
+    echo "[PepperSeed] ERROR: Stage 1 SHA-256 mismatch! Expected $STAGE1_SHA got $ACTUAL_SHA"
+    [ "$PEPPER_SELFTEST" = "1" ] && poweroff -f
     exec /bin/sh
   fi
-  echo "[PepperSeed] SHA-256 verified."
+  echo "[PepperSeed] SHA-256 verified: ${ACTUAL_SHA}"
 fi
 
-# 5. Mount Stage 1 squashfs + writable tmpfs overlay and switch_root to Cage/Wayland Login
+# 7. Mount Stage 1 squashfs + writable tmpfs overlay and switch_root straight into Stage 1!
 mkdir -p /run/pepper/upper /run/pepper/work /run/pepper/modules
 mount -t squashfs -o loop,ro /run/pepper/stage1-harness.squashfs /mnt/stage1
 mount -t overlay overlay \
   -o lowerdir=/mnt/stage1,upperdir=/run/pepper/upper,workdir=/run/pepper/work \
   /mnt/newroot
 
-mkdir -p /mnt/newroot/run/pepper
+mkdir -p /mnt/newroot/run/pepper /mnt/newroot/proc /mnt/newroot/sys /mnt/newroot/dev
 mount --move /run/pepper /mnt/newroot/run/pepper
 
-echo "[PepperSeed] Launching Stage 1 Pepper AI Harness (straight to login)..."
+echo "[PepperSeed] Switching root into Stage 1 Pepper AI Harness..."
 exec switch_root /mnt/newroot /sbin/init

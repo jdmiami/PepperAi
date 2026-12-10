@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  typescript-and-tests:
+    name: Build & Test TypeScript Monorepo
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm test
+
+  rust-harness-daemon:
+    name: Build & Test Static Rust pepper-harnessd
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo test --manifest-path packages/harness-daemon/Cargo.toml
+      - run: cargo build --release --target x86_64-unknown-linux-musl --manifest-path packages/harness-daemon/Cargo.toml
+
+  shellcheck-os-scripts:
+    name: Lint Netboot & OS Shell Scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          shellcheck \
+            scripts/dev.sh \
+            os/netboot/build-os-images.sh \
+            os/netboot/pepper-seed/init \
+            os/netboot/pepper-seed/wifi-setup.sh \
+            os/netboot/pepper-seed/pepper-hydrate.sh \
+            os/netboot/pepper-seed/udhcpc.script \
+            os/netboot/pepper-seed/build-seed.sh \
+            os/netboot/stage1-harness/stage1-init.sh \
+            os/netboot/stage1-harness/cage-kiosk.sh \
+            os/netboot/stage1-harness/build-stage1.sh \
+            os/netboot/qemu/qemu-boot.sh

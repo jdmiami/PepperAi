@@ -1,0 +1,18 @@
+services:
+  pepperai:
+    build: .
+    ports:
+      - "4321:4321"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - PORT=4321
+      - PEPPER_OS_ASSETS_DIR=/app/os-assets
+    volumes:
+      - pepperai_state:/app/apps/control-plane/data
+      - ./os/netboot/out:/app/os-assets:ro
+    restart: unless-stopped
+
+volumes:
+  pepperai_state:

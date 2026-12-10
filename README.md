@@ -100,18 +100,30 @@ pnpm test
 pnpm test:rust
 ```
 
-### 3. Build Netboot Images & Boot in QEMU
+### 3. Build Flashable UEFI USB Image (`pepper-seed-80tj-x86_64.img.gz`) & Verify in QEMU
 
 ```bash
-# Inspect or build the <2MB iPXE image
-docker build -f os/netboot/ipxe/Dockerfile.ipxe -t pepperai-ipxe os/netboot/ipxe
+# Build real flashable 40 MB UEFI USB image + 6 MB Stage 1 SquashFS + 577 KB static musl daemon (rootless!)
+./os/netboot/build-os-images.sh
 
-# Build the ~40MB Wi-Fi-capable Pepper Seed stub
-./os/netboot/pepper-seed/build-seed.sh
+# Boot-test Stage 0 -> Stage 1 online hydration & SHA-256 verification inside QEMU
+./os/netboot/qemu/qemu-boot.sh --selftest
 
-# Test network-booting against your local Control Plane in QEMU
-./os/netboot/qemu/qemu-boot.sh
+# Or build the <2 MB Ethernet-only iPXE EFI/ISO stubs
+docker build -f os/netboot/ipxe/Dockerfile.ipxe --output os/netboot/out os/netboot/ipxe
 ```
+
+### 4. Deploy Control Plane (Docker / Fly.io / Render)
+
+```bash
+# Self-host Control Plane + Console UI + Netboot Asset Server on port 4321
+docker compose up --build
+
+# Or deploy to Fly.io / Render using the included fly.toml or render.yaml
+fly launch --copy-config
+```
+
+Pre-built flashable USB images (`pepper-seed-80tj-x86_64.img.gz`) and checksums (`SHA256SUMS.txt`) are published on [GitHub Releases](https://github.com/jdmiami/PepperAi/releases).
 
 ---
 

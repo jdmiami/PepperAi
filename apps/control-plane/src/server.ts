@@ -26,6 +26,7 @@ export function createControlPlaneApp(options?: {
   persistPath?: string;
   publicUrl?: string;
   staticUiDir?: string;
+  osAssetsDir?: string;
 }): ControlPlaneApp {
   const app = express();
   app.use(cors());
@@ -43,9 +44,32 @@ export function createControlPlaneApp(options?: {
   const broker = new VmBroker(store);
   const pepper = new PepperAiEngine(store, broker);
   const publicUrl = (options?.publicUrl || process.env.PEPPER_PUBLIC_URL || 'http://localhost:4321').replace(/\/$/, '');
+  const osAssetsDir = options?.osAssetsDir || process.env.PEPPER_OS_ASSETS_DIR;
+
+  function resolveOsAsset(filename: string): string | null {
+    if (!osAssetsDir) return null;
+    const candidate = path.join(osAssetsDir, filename);
+    return fs.existsSync(candidate) ? candidate : null;
+  }
+
+  function fileSha256AndMb(filePath: string): { sha256: string; sizeMb: number } {
+    const buf = fs.readFileSync(filePath);
+    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    const sizeMb = Number((buf.byteLength / (1024 * 1024)).toFixed(2));
+    return { sha256, sizeMb };
+  }
+
+  function buildModulePayload(modId: string, version: string): { payload: Buffer; sha256: string } {
+    const realFile = resolveOsAsset(`modules/${modId}.bundle`);
+    const payload = realFile
+      ? fs.readFileSync(realFile)
+      : Buffer.from(`PEPPERAI_MODULE_BUNDLE:${modId}:${version}`, 'utf-8');
+    const sha256 = crypto.createHash('sha256').update(payload).digest('hex');
+    return { payload, sha256 };
+  }
 
   // =========================================================================
-  // 1. Health, Online Probe & Stage 0/1 Netboot Manifests
+  // 1. Health, Online Probe & Stage 0/1 Netboot Manifests + Binary Assets
   // =========================================================================
   app.get('/api/v1/health', (_req, res) => {
     res.json({
@@ -60,48 +84,85 @@ export function createControlPlaneApp(options?: {
     const deviceId = typeof req.query.deviceId === 'string' ? req.query.deviceId : 'dev-living-room';
     store.touchDevice(deviceId);
 
+    const requestBase = `${req.protocol}://${req.get('host') || new URL(publicUrl).host}`;
+    const stage1File = resolveOsAsset('stage1-harness.squashfs');
+    const stage1Meta = stage1File
+      ? fileSha256AndMb(stage1File)
+      : {
+          sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+          sizeMb: 74.2
+        };
+
     const manifest: BootManifest = {
       version: '0.1.0',
       channel: 'stable',
       generatedAt: new Date().toISOString(),
-      controlPlaneUrl: publicUrl,
+      controlPlaneUrl: requestBase,
       stage0: {
         ipxeVersion: '1.21.1-pepper',
-        pepperSeedVersion: '0.1.0-alpine-wifi6',
-        ipxeScriptUrl: `${publicUrl}/api/v1/boot/pepper.ipxe`
+        pepperSeedVersion: '0.1.0-alpine-80tj-wifi',
+        ipxeScriptUrl: `${requestBase}/api/v1/boot/pepper.ipxe`
       },
       stage1: {
-        kernelUrl: `${publicUrl}/api/v1/boot/vmlinuz-pepper`,
-        initramfsUrl: `${publicUrl}/api/v1/boot/initramfs-stage1.img`,
-        harnessSquashfsUrl: `${publicUrl}/api/v1/boot/stage1-harness.squashfs`,
-        harnessSizeMb: 74.2,
-        harnessSha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+        kernelUrl: `${requestBase}/api/v1/boot/vmlinuz-pepper`,
+        initramfsUrl: `${requestBase}/api/v1/boot/initramfs-stage1.img`,
+        harnessSquashfsUrl: `${requestBase}/api/v1/boot/stage1-harness.squashfs`,
+        harnessSizeMb: stage1Meta.sizeMb,
+        harnessSha256: stage1Meta.sha256
       },
-      modulesCatalogUrl: `${publicUrl}/api/v1/modules/manifest`
+      modulesCatalogUrl: `${requestBase}/api/v1/modules/manifest`
     };
     res.json(manifest);
   });
 
-  app.get('/api/v1/boot/pepper.ipxe', (_req, res) => {
+  app.get('/api/v1/boot/pepper.ipxe', (req, res) => {
+    const requestBase = `${req.protocol}://${req.get('host') || new URL(publicUrl).host}`;
     res.type('text/plain').send(
       [
         '#!ipxe',
-        `set base_url ${publicUrl}/api/v1/boot`,
+        `set base_url ${requestBase}/api/v1/boot`,
         'echo [PepperAi] Online! Streaming Stage 1 Pepper AI Harness into RAM...',
-        `kernel \${base_url}/vmlinuz-pepper initrd=initramfs-stage1.img quiet splash pepper.control_plane=${publicUrl} pepper.mode=ipxe-ethernet`,
+        `kernel \${base_url}/vmlinuz-pepper initrd=initramfs-stage1.img quiet splash pepper.control_plane=${requestBase} pepper.mode=ipxe-ethernet`,
         'initrd ${base_url}/initramfs-stage1.img',
         'boot'
       ].join('\n')
     );
   });
 
-  app.get('/api/v1/modules/manifest', (_req, res) => {
+  // Stream real built Stage 0/1 OS binaries when present in os/netboot/out
+  for (const assetName of [
+    'stage1-harness.squashfs',
+    'vmlinuz-pepper',
+    'initramfs-stage1.img',
+    'pepper-seed-80tj-x86_64.img.gz',
+    'pepper-ipxe.iso',
+    'pepper-ipxe.efi',
+    'SHA256SUMS.txt'
+  ]) {
+    app.get(`/api/v1/boot/${assetName}`, (_req, res) => {
+      const filePath = resolveOsAsset(assetName);
+      if (!filePath) {
+        res.status(404).json({
+          error: `Boot asset ${assetName} not built yet. Run os/netboot/stage1-harness/build-stage1.sh or download from GitHub Releases.`
+        });
+        return;
+      }
+      res.sendFile(filePath);
+    });
+  }
+
+  app.get('/api/v1/modules/manifest', (req, res) => {
+    const requestBase = `${req.protocol}://${req.get('host') || new URL(publicUrl).host}`;
     res.json({
       generatedAt: new Date().toISOString(),
-      modules: THIN_CLIENT_MODULES.map((m) => ({
-        ...m,
-        downloadUrl: `${publicUrl}${m.downloadPath}`
-      }))
+      modules: THIN_CLIENT_MODULES.map((m) => {
+        const { sha256 } = buildModulePayload(m.id, m.version);
+        return {
+          ...m,
+          sha256,
+          downloadUrl: `${requestBase}${m.downloadPath}`
+        };
+      })
     });
   });
 
@@ -112,9 +173,9 @@ export function createControlPlaneApp(options?: {
       res.status(404).json({ error: 'Module not found' });
       return;
     }
-    const payload = Buffer.from(`PEPPERAI_MODULE_BUNDLE:${mod.id}:${mod.version}`, 'utf-8');
+    const { payload, sha256 } = buildModulePayload(mod.id, mod.version);
     res.setHeader('X-Pepper-Module-Id', mod.id);
-    res.setHeader('X-Pepper-Sha256', crypto.createHash('sha256').update(payload).digest('hex'));
+    res.setHeader('X-Pepper-Sha256', sha256);
     res.type('application/octet-stream').send(payload);
   });
 
@@ -313,6 +374,23 @@ export function createControlPlaneApp(options?: {
     res.json({ session: updated });
   });
 
+  app.get('/api/v1/sessions/:sessionId/wireguard', (req, res) => {
+    const tunnel = broker.getWireGuardTunnel(req.params.sessionId);
+    if (!tunnel) {
+      res.status(404).json({ error: 'No WireGuard tunnel associated with this session' });
+      return;
+    }
+    res.json({
+      sessionId: tunnel.sessionId,
+      clientAddress: tunnel.clientAddress,
+      vmAddress: tunnel.vmAddress,
+      relayEndpoint: tunnel.relayEndpoint,
+      clientPublicKey: tunnel.clientPublicKey,
+      vmPublicKey: tunnel.vmPublicKey,
+      clientConfig: tunnel.clientConfig
+    });
+  });
+
   app.post('/api/v1/sessions/:sessionId/terminate', async (req, res) => {
     const updated = await broker.endSession(req.params.sessionId, 'ended');
     if (!updated) {
@@ -373,6 +451,25 @@ export function createControlPlaneApp(options?: {
       monthlySpendUsd: store.getState().monthlySpendUsd,
       liveCloudProvisioning: store.liveCloudProvisioning
     });
+  });
+
+  app.post('/api/v1/parent/profiles', (req, res) => {
+    const { name, age, ageTier, avatarEmoji, avatarColor, pin, dailyLimitMinutes, bedtimeHour } = req.body || {};
+    if (typeof name !== 'string' || !name.trim()) {
+      res.status(400).json({ error: 'Profile name is required' });
+      return;
+    }
+    const profile = store.addProfile({
+      name,
+      age: Number(age || 9),
+      ageTier: ageTier === 'explorer' || ageTier === 'builder' || ageTier === 'teen' ? ageTier : 'builder',
+      avatarEmoji: typeof avatarEmoji === 'string' ? avatarEmoji : '🚀',
+      avatarColor: typeof avatarColor === 'string' ? avatarColor : '#0E8F90',
+      pin: Array.isArray(pin) ? (pin as PinSymbol[]) : ['triangle', 'circle', 'square', 'star'],
+      dailyLimitMinutes: typeof dailyLimitMinutes === 'number' ? dailyLimitMinutes : undefined,
+      bedtimeHour: typeof bedtimeHour === 'number' ? bedtimeHour : undefined
+    });
+    res.status(201).json({ profile });
   });
 
   app.patch('/api/v1/parent/profiles/:kidId', (req, res) => {

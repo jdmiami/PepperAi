@@ -156,6 +156,19 @@ export const pepperApi = {
     });
   },
 
+  addKidProfile(payload: {
+    name: string;
+    age: number;
+    ageTier: 'explorer' | 'builder' | 'teen';
+    avatarEmoji: string;
+    pin: PinSymbol[];
+  }) {
+    return requestJson('/api/v1/parent/profiles', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  },
+
   regeneratePairingCode(): Promise<{ pairingCode: string }> {
     return requestJson('/api/v1/parent/pairing-code', { method: 'POST' });
   }

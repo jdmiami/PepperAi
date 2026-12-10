@@ -8,6 +8,7 @@ pub struct HardwareProbe {
     pub latency_ms: Option<u64>,
     pub interfaces: Vec<String>,
     pub cpu_cores: usize,
+    pub cpu_model: String,
     pub memory_total_mb: u64,
     pub boot_mode: String,
 }
@@ -17,6 +18,7 @@ pub fn probe_host(control_plane_url: &str) -> HardwareProbe {
     let cpu_cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2);
+    let cpu_model = read_cpu_model();
     let memory_total_mb = read_mem_total_mb();
     let boot_mode = detect_boot_mode();
     let (online, latency_ms) = probe_control_plane(control_plane_url);
@@ -26,9 +28,26 @@ pub fn probe_host(control_plane_url: &str) -> HardwareProbe {
         latency_ms,
         interfaces,
         cpu_cores,
+        cpu_model,
         memory_total_mb,
         boot_mode,
     }
+}
+
+fn read_cpu_model() -> String {
+    if let Ok(content) = fs::read_to_string("/proc/cpuinfo") {
+        for line in content.lines() {
+            if let Some(rest) = line.strip_prefix("model name") {
+                if let Some(val) = rest.split(':').nth(1) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_string();
+                    }
+                }
+            }
+        }
+    }
+    "x86_64 Thin Client CPU".to_string()
 }
 
 fn list_net_interfaces() -> Vec<String> {

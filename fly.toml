@@ -1,0 +1,20 @@
+app = "pepperai-control-plane"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "4321"
+  PEPPER_LLM_PROVIDER = "gpuai"
+
+[http_service]
+  internal_port = 4321
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

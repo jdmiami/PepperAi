@@ -1,27 +1,28 @@
 # PepperAi Roadmap
 
-## Phase 1 — Architectural Foundation & Working Vertical Slice (Current MVP)
-- [x] Public MIT monorepo + Architecture Master Plan & ADRs
-- [x] Stage 0 Netboot scripts (`iPXE <2MB` + `Pepper Seed` Alpine Wi-Fi stub + Stage 1 Cage kiosk packager + QEMU runner)
-- [x] Guest VM image recipes (Linux CPU Selkies WebRTC, Linux GPU Vulkan/Sunshine, Windows GPU Sunshine/WireGuard PowerShell bootstrap)
-- [x] Zero-dependency Rust `pepper-harnessd` daemon (online probe, hardware inventory, SHA-256 verified `tmpfs` RAM module hydrator, stream launcher)
-- [x] TypeScript Control Plane with Pepper AI Engine (GPU.ai / OpenAI / Gemini / Anthropic + zero-key safe fallback), Age-Tier Safety Guard, Multi-Cloud VM Broker (`GPU.ai`, `Windows GPU`, `Linux CPU`, `Homelab`), and SSE hydration streaming
-- [x] 10-Foot Console UI (Gamepad + Voice + Keyboard) with Boot -> Avatar/PIN Login -> Pepper Companion -> Live Hydration + Warm-Up Game -> Stream Viewport + Guide Overlay
-- [x] Integrated Parent Companion Web Dashboard (`/parent`) with approvals, playtime/budget caps, live VM controls, and activity log
+## Phase 1 — Architectural Foundation & Vertical Slice (Shipped in `v0.1.0`)
+- [x] Public MIT monorepo + Architecture Master Plan & 4 ADRs
+- [x] Stage 0 Netboot (`iPXE <2 MB` + `Pepper Seed` Alpine Wi-Fi stub) & Stage 1 Cage/Wayland kiosk
+- [x] Guest VM image recipes (Linux CPU Selkies WebRTC, Linux GPU Vulkan/Sunshine, Windows 11 GPU PowerShell bootstrap)
+- [x] Zero-dependency static musl Rust `pepper-harnessd` daemon (online probe, `/proc/cpuinfo` inventory, SHA-256 `tmpfs` RAM hydrator, hardware-aware H.264 VA-API stream profile selector)
+- [x] TypeScript Control Plane with Pepper AI Engine (GPU.ai / OpenAI / zero-key Kid-Safe Engine), Age-Tier Safety Guard, Multi-Cloud + Homelab VM Broker, and SSE hydration streams
+- [x] 10-Foot Console OS Shell (Gamepad + Voice + Keyboard) + Integrated Parent Companion Dashboard (`/parent`) with 1-tap approvals, playtime/budget caps, and custom kid profile creation
+- [x] Reference hardware tuning for **Lenovo IdeaPad 110-15ACL (`80TJ` — AMD A6-7310, 4 GB DDR3L + 1.5 GB zstd `zram`, Radeon R4 UVD 4.2 H.264 VA-API, QCA9377/RTL8821AE Wi-Fi)
 
-## Phase 2 — Bare-Metal Hardware Lab & Real Streaming Pipelines
-- [ ] Automated GitHub Actions CI building signed `pepper-ipxe.iso`, `pepper-seed-x86_64.img`, and `stage1-harness.squashfs` release artifacts
-- [ ] Pre-built OCI images pushed to GHCR for `linux-cpu-webrtc` and `linux-gpu-gaming` (ready for 1-click `gpu.ai` launches)
-- [ ] Embedded native Moonlight-qt / libmoonlight-common-c bridge + automated Headscale/WireGuard ephemeral peer provisioning
-- [ ] End-to-end S3/R2 encrypted cloud save hydration & differential sync checkpoints
+## Phase 2 — Real UEFI Bootable OS Images, WireGuard & CI/CD (Shipped in `v0.1.0`)
+- [x] Rootless reproducible OS builder (`os/netboot/build-os-images.sh`) producing a real flashable 40 MB UEFI GPT FAT32 USB image (`pepper-seed-80tj-x86_64.img.gz`) + 6.0 MB `stage1-harness.squashfs` + 577 KB static musl `pepper-harnessd`
+- [x] Verified pure **OVMF UEFI -> GRUB2 `BOOTX64.EFI` -> Alpine 6.12 -> `zram` -> Online Probe -> SHA-256 Stage 1 SquashFS -> `switch_root` -> Rust `pepper-harnessd` -> Live Control Plane Handshake & HTTP Module Hydration** in QEMU
+- [x] Standards-compliant Curve25519 ephemeral per-session WireGuard tunnel generator (`apps/control-plane/src/network/wireguard.ts`)
+- [x] GitHub Actions CI (`ci.yml`), automated OS image + QEMU selftest release builder (`build-os-images.yml`), and GHCR cloud VM image publisher (`build-vm-images.yml`)
+- [x] 1-click self-hosting & cloud deployment configs (`Dockerfile`, `docker-compose.yml`, `fly.toml`, `render.yaml`)
 
-## Phase 3 — Production Family Platform & Voice Immersion
-- [ ] Real-time bidirectional voice streaming (WebRTC audio + ultra-low-latency TTS/STT) for natural "Hey Pepper" conversation
-- [ ] Screen-context aware Pepper Co-Pilot inside the Guide-button overlay (parent opt-in) for live game/coding hints
-- [ ] Warm VM pool scheduler & hibernation snapshots for `<15s` Windows GPU resume
-- [ ] Multi-region edge netboot CDN + optional managed family credits billing (Stripe) alongside BYOK
+## Phase 3 — Live Voice Immersion, Signed Secure Boot & Warm GPU Pools (Next)
+- [ ] Full graphical Cage/Wayland + embedded Moonlight-qt Stage 1 squashfs bundle with signed UEFI Shim for Secure Boot enabled laptops
+- [ ] Real-time bidirectional voice streaming (WebRTC audio + ultra-low-latency TTS/STT) for hands-free "Hey Pepper" conversation
+- [ ] Opt-in screen-context aware Pepper Co-Pilot inside the Guide-button overlay for live game/coding hints
+- [ ] Warm VM pool scheduler & hibernation snapshots for `<15s` Windows GPU resume + Stripe managed family credits alongside BYOK
 
-## Phase 4 — Hardware Ecosystem & Community Plugins
+## Phase 4 — ARM64 & STEM Classroom Fleet Mode
 - [ ] ARM64 Pepper Seed builds (Raspberry Pi 5, Orange Pi, Apple Silicon Linux)
-- [ ] Community App/Game Blueprint registry (declarative YAML manifests for hydration layers and controller profiles)
+- [ ] Declarative community App/Game Blueprint registry (hydration layers + controller profiles)
 - [ ] Classroom / STEM Lab fleet mode (LAN PXE server + teacher dashboard)
