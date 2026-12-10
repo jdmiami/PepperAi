@@ -50,7 +50,7 @@ echo "=========================================================="
 
 # 1. Load essential kernel modules (af_packet for DHCP, ext4 for USB PEPPERDATA, WireGuard/TUN, USB, zram, Lenovo 80TJ Wi-Fi/LAN/GPU)
 for mod in \
-  af_packet zram loop squashfs overlay ext4 vfat nls_cp437 nls_iso8859-1 \
+  af_packet zram loop squashfs overlay crc32c_generic crc32c-intel ext4 vfat nls_cp437 nls_iso8859-1 \
   tun udp_tunnel ip6_udp_tunnel wireguard \
   xhci-pci ehci-pci usb-storage uas sd_mod virtio_blk virtio_pci \
   virtio_net r8169 e1000 e1000e \

@@ -255,7 +255,7 @@ MOD_DST="${SEED_INIT}/lib/modules/${KVER}"
 mkdir -p "${MOD_DST}"
 cp -a "${MOD_SRC}"/modules.builtin* "${MOD_SRC}/modules.order" "${MOD_DST}/" 2>/dev/null || true
 
-TARGET_MODULES="af_packet zram loop squashfs overlay ext4 vfat nls_cp437 nls_iso8859-1 nls_utf8 \
+TARGET_MODULES="af_packet zram loop squashfs overlay crc32c_generic crc32c_intel libcrc32c ext4 vfat nls_cp437 nls_iso8859-1 nls_utf8 \
   tun udp_tunnel ip6_udp_tunnel wireguard \
   xhci_pci ehci_pci ohci_pci usb_storage uas sd_mod virtio_blk virtio_pci \
   virtio_net r8169 e1000 e1000e \
