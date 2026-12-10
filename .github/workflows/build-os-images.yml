@@ -1,0 +1,105 @@
+name: Build & Release OS Images
+
+on:
+  workflow_dispatch:
+    inputs:
+      control_plane_url:
+        description: Default Control Plane URL baked into pepper-config.env
+        required: false
+        default: http://10.0.2.2:4321
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-pepper-os:
+    name: Build UEFI Pepper Seed USB, Stage 1 SquashFS & iPXE + QEMU Boot Verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install OS Builder & QEMU Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            squashfs-tools dosfstools mtools parted grub-efi-amd64-bin grub-common \
+            cpio zstd musl-tools qemu-system-x86 ovmf
+
+      - name: Build Control Plane & Console UI
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Build Flashable UEFI Pepper Seed USB & Stage 1 SquashFS
+        env:
+          PEPPER_DEFAULT_CONTROL_PLANE: ${{ inputs.control_plane_url || 'http://10.0.2.2:4321' }}
+        run: ./os/netboot/build-os-images.sh
+
+      - name: Build <2MB iPXE EFI & ISO Stubs
+        run: |
+          docker build -f os/netboot/ipxe/Dockerfile.ipxe --output os/netboot/out os/netboot/ipxe
+          (cd os/netboot/out && sha256sum pepper-ipxe.efi pepper-ipxe.iso >> SHA256SUMS.txt)
+
+      - name: Automated QEMU Stage 0 -> Stage 1 Online Boot Verification
+        run: |
+          node apps/control-plane/dist/index.js > /tmp/cp.log 2>&1 &
+          CP_PID=$!
+          trap 'kill $CP_PID 2>/dev/null || true' EXIT
+          sleep 2
+          ./os/netboot/qemu/qemu-boot.sh --selftest | tee /tmp/qemu.log
+          grep -q "PEPPERAI_SELFTEST_PASSED" /tmp/qemu.log
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pepperai-os-images-x86_64
+          path: |
+            os/netboot/out/pepper-seed-80tj-x86_64.img.gz
+            os/netboot/out/stage1-harness.squashfs
+            os/netboot/out/vmlinuz-pepper
+            os/netboot/out/initramfs-stage1.img
+            os/netboot/out/pepper-harnessd-linux-x86_64
+            os/netboot/out/pepper-ipxe.iso
+            os/netboot/out/pepper-ipxe.efi
+            os/netboot/out/SHA256SUMS.txt
+
+      - name: Attach Artifacts to GitHub Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          gh release upload "$TAG" \
+            os/netboot/out/pepper-seed-80tj-x86_64.img.gz \
+            os/netboot/out/stage1-harness.squashfs \
+            os/netboot/out/vmlinuz-pepper \
+            os/netboot/out/initramfs-stage1.img \
+            os/netboot/out/pepper-harnessd-linux-x86_64 \
+            os/netboot/out/pepper-ipxe.iso \
+            os/netboot/out/pepper-ipxe.efi \
+            os/netboot/out/SHA256SUMS.txt \
+            --clobber || \
+          gh release create "$TAG" \
+            os/netboot/out/pepper-seed-80tj-x86_64.img.gz \
+            os/netboot/out/stage1-harness.squashfs \
+            os/netboot/out/vmlinuz-pepper \
+            os/netboot/out/initramfs-stage1.img \
+            os/netboot/out/pepper-harnessd-linux-x86_64 \
+            os/netboot/out/pepper-ipxe.iso \
+            os/netboot/out/pepper-ipxe.efi \
+            os/netboot/out/SHA256SUMS.txt \
+            --title "PepperAi ${TAG}" \
+            --generate-notes

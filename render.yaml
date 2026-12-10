@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: pepperai-control-plane
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: PORT
+        value: 4321
+      - key: PEPPER_LLM_PROVIDER
+        value: gpuai
+      - key: GPUAI_API_KEY
+        sync: false

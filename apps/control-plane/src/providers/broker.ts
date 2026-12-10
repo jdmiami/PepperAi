@@ -11,6 +11,7 @@ import {
   type WarmupQuestion
 } from '@pepperai/shared';
 import type { HouseholdStore } from '../store.js';
+import { createSessionWireGuardTunnel, type SessionWireGuardTunnel } from '../network/wireguard.js';
 import { GpuAiProvider } from './gpuai.js';
 import { HomelabProvider } from './homelab.js';
 import { LinuxCpuProvider } from './linux-cpu.js';
@@ -92,9 +93,14 @@ export class VmBroker extends EventEmitter {
   public readonly linuxCpu = new LinuxCpuProvider();
   public readonly homelab = new HomelabProvider();
   private readonly timers = new Map<string, NodeJS.Timeout[]>();
+  private readonly wireguardTunnels = new Map<string, SessionWireGuardTunnel>();
 
   constructor(private readonly store: HouseholdStore) {
     super();
+  }
+
+  getWireGuardTunnel(sessionId: string): SessionWireGuardTunnel | undefined {
+    return this.wireguardTunnels.get(sessionId);
   }
 
   getProviderSummaries(): ProviderConfigSummary[] {
@@ -122,6 +128,14 @@ export class VmBroker extends EventEmitter {
   async startSession(profile: KidProfile, app: CatalogItem): Promise<ActiveSession> {
     const household = this.store.getState();
     const sessionId = `sess-${crypto.randomBytes(4).toString('hex')}`;
+    const wgTunnel =
+      app.streamProtocol === 'moonlight-wireguard'
+        ? createSessionWireGuardTunnel(sessionId)
+        : undefined;
+    if (wgTunnel) {
+      this.wireguardTunnels.set(sessionId, wgTunnel);
+    }
+
     const requiredModules = getModulesByIds(app.requiredModules);
     const totalModMb = requiredModules.reduce((acc, m) => acc + m.sizeMb, 0);
     const saveManifest: CloudSaveManifest = {
@@ -172,12 +186,12 @@ export class VmBroker extends EventEmitter {
           app.streamProtocol === 'local-ram'
             ? 'Mounting Tier 0 Console Canvas'
             : app.streamProtocol === 'moonlight-wireguard'
-              ? 'Handshaking Moonlight 120fps + WireGuard tunnel'
+              ? 'Handshaking Moonlight H.264 VA-API + WireGuard tunnel'
               : 'Connecting hardware-decoded WebRTC stream',
         kind: 'stream',
         status: 'pending',
         progressPct: 0,
-        detail: app.streamProtocol
+        detail: wgTunnel ? `wg ${wgTunnel.clientAddress} <-> ${wgTunnel.vmAddress}` : app.streamProtocol
       }
     ];
 
@@ -189,7 +203,8 @@ export class VmBroker extends EventEmitter {
       app,
       saveManifest,
       liveProvisioningEnabled: this.store.liveCloudProvisioning,
-      maxPricePerHourUsd: Math.max(0.5, household.monthlyBudgetCapUsd - household.monthlySpendUsd)
+      maxPricePerHourUsd: Math.max(0.5, household.monthlyBudgetCapUsd - household.monthlySpendUsd),
+      wireguardConfigB64: wgTunnel?.vmConfigBase64
     });
 
     const session: ActiveSession = {

@@ -1,10 +1,12 @@
 mod config;
+mod http_client;
 mod hydrator;
 mod launcher;
 mod network;
 mod sha256;
 
 use config::HarnessConfig;
+use http_client::{http_get_bytes, http_post_json};
 use hydrator::ModuleHydrator;
 use launcher::plan_stream_launch;
 use network::probe_host;
@@ -43,6 +45,47 @@ fn extract_json_field(body: &str, key: &str) -> Option<String> {
     }
 }
 
+fn announce_online_to_control_plane(cfg: &HarnessConfig) {
+    let probe = probe_host(&cfg.control_plane_url);
+    let hw = format!(
+        "{} ({}c) • {}MB RAM • [{}]",
+        probe.cpu_model,
+        probe.cpu_cores,
+        probe.memory_total_mb,
+        probe.interfaces.join(",")
+    );
+    let payload = format!(
+        r#"{{"deviceId":"{}","bootMode":"{}","hardwareSummary":"{}"}}"#,
+        json_escape(&cfg.device_id),
+        json_escape(&probe.boot_mode),
+        json_escape(&hw)
+    );
+    let url = format!(
+        "{}/api/v1/auth/device-handshake",
+        cfg.control_plane_url.trim_end_matches('/')
+    );
+    match http_post_json(&url, &payload) {
+        Ok(res) if res.status_code == 200 => {
+            println!(
+                "[pepper-harnessd] Online handshake OK -> {} ({})",
+                url, hw
+            );
+        }
+        Ok(res) => {
+            println!(
+                "[pepper-harnessd] Handshake returned HTTP {} at {}",
+                res.status_code, url
+            );
+        }
+        Err(err) => {
+            println!(
+                "[pepper-harnessd] Deferred handshake ({}): {}",
+                url, err
+            );
+        }
+    }
+}
+
 fn handle_client(
     mut stream: TcpStream,
     cfg: Arc<HarnessConfig>,
@@ -60,7 +103,11 @@ fn handle_client(
     let request_line = lines.next().unwrap_or("");
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
-        write_json(&mut stream, "400 Bad Request", r#"{"error":"malformed request"}"#);
+        write_json(
+            &mut stream,
+            "400 Bad Request",
+            r#"{"error":"malformed request"}"#,
+        );
         return;
     }
     let method = parts[0];
@@ -74,7 +121,11 @@ fn handle_client(
 
     match (method, path) {
         ("GET", "/health") => {
-            write_json(&mut stream, "200 OK", r#"{"status":"ok","service":"pepper-harnessd"}"#);
+            write_json(
+                &mut stream,
+                "200 OK",
+                r#"{"status":"ok","service":"pepper-harnessd"}"#,
+            );
         }
         ("GET", "/status") => {
             let probe = probe_host(&cfg.control_plane_url);
@@ -90,13 +141,14 @@ fn handle_client(
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "null".to_string());
             let json = format!(
-                r#"{{"deviceId":"{}","controlPlaneUrl":"{}","online":{},"latencyMs":{},"bootMode":"{}","cpuCores":{},"memoryTotalMb":{},"interfaces":[{}],"hydratedModuleCount":{}}}"#,
+                r#"{{"deviceId":"{}","controlPlaneUrl":"{}","online":{},"latencyMs":{},"bootMode":"{}","cpuCores":{},"cpuModel":"{}","memoryTotalMb":{},"interfaces":[{}],"hydratedModuleCount":{}}}"#,
                 json_escape(&cfg.device_id),
                 json_escape(&cfg.control_plane_url),
                 probe.online,
                 latency,
                 json_escape(&probe.boot_mode),
                 probe.cpu_cores,
+                json_escape(&probe.cpu_model),
                 probe.memory_total_mb,
                 ifaces_json,
                 loaded_count
@@ -119,16 +171,30 @@ fn handle_client(
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            write_json(&mut stream, "200 OK", &format!(r#"{{"modules":[{}]}}"#, items));
+            write_json(
+                &mut stream,
+                "200 OK",
+                &format!(r#"{{"modules":[{}]}}"#, items),
+            );
         }
         ("POST", "/hydrate") => {
             let module_id =
                 extract_json_field(body, "moduleId").unwrap_or_else(|| "theme-kid-pack".to_string());
             let expected = extract_json_field(body, "sha256");
-            let synthetic_payload = format!("pepperai-module:{}:v0.1.0", module_id);
+
+            // Stream real module bundle over HTTP from Control Plane when reachable
+            let bundle_url = format!(
+                "{}/api/v1/modules/bundle/{}",
+                cfg.control_plane_url.trim_end_matches('/'),
+                module_id
+            );
+            let payload_bytes = match http_get_bytes(&bundle_url) {
+                Ok(resp) if resp.status_code == 200 && !resp.body.is_empty() => resp.body,
+                _ => format!("PEPPERAI_MODULE_BUNDLE:{}:0.1.0", module_id).into_bytes(),
+            };
+
             let mut guard = hydrator.lock().unwrap();
-            match guard.hydrate_bytes(&module_id, synthetic_payload.as_bytes(), expected.as_deref())
-            {
+            match guard.hydrate_bytes(&module_id, &payload_bytes, expected.as_deref()) {
                 Ok(m) => {
                     let json = format!(
                         r#"{{"hydrated":true,"id":"{}","sha256":"{}","mountPath":"{}","bytes":{}}}"#,
@@ -166,7 +232,11 @@ fn handle_client(
             write_json(&mut stream, "200 OK", &json);
         }
         _ => {
-            write_json(&mut stream, "404 Not Found", r#"{"error":"route not found"}"#);
+            write_json(
+                &mut stream,
+                "404 Not Found",
+                r#"{"error":"route not found"}"#,
+            );
         }
     }
 }
@@ -181,6 +251,9 @@ fn main() {
         "[pepper-harnessd] Listening on http://{} (control-plane: {})",
         cfg.bind_addr, cfg.control_plane_url
     );
+
+    let cfg_boot = Arc::clone(&cfg);
+    thread::spawn(move || announce_online_to_control_plane(&cfg_boot));
 
     for stream in listener.incoming().flatten() {
         let cfg = Arc::clone(&cfg);

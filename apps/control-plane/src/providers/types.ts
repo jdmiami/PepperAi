@@ -8,6 +8,7 @@ export interface ProvisionRequest {
   saveManifest: CloudSaveManifest;
   liveProvisioningEnabled: boolean;
   maxPricePerHourUsd: number;
+  wireguardConfigB64?: string;
 }
 
 export interface ProvisionedVm {

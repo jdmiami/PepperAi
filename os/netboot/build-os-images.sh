@@ -1,0 +1,389 @@
+#!/usr/bin/env bash
+# PepperAi Master Rootless OS Image Builder (Works on Ubuntu 24.04 & GitHub Actions — ZERO root / ZERO loopback mount!)
+# Builds:
+#   1. os/netboot/out/pepper-harnessd-linux-x86_64   (100% static musl Rust binary)
+#   2. os/netboot/out/stage1-harness.squashfs        (Alpine 3.21 + static pepper-harnessd RAM rootfs)
+#   3. os/netboot/out/vmlinuz-pepper                 (Alpine 3.21 linux-lts kernel for iPXE & Pepper Seed)
+#   4. os/netboot/out/initramfs-stage1.img           (Pepper Seed Wi-Fi + Lenovo 80TJ firmware initramfs)
+#   5. os/netboot/out/pepper-seed-80tj-x86_64.img    (Flashable GPT + FAT32 UEFI USB image for Lenovo 80TJ & any x86_64 PC)
+#   6. os/netboot/out/pepper-seed-80tj-x86_64.img.gz (Gzipped USB image ready for Rufus / balenaEtcher)
+#   7. os/netboot/out/SHA256SUMS.txt                 (Cryptographic checksums of all artifacts)
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+OUT_DIR="${SCRIPT_DIR}/out"
+ALPINE_BRANCH="${ALPINE_BRANCH:-v3.21}"
+ALPINE_REPO="https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}/main"
+DEFAULT_CONTROL_PLANE="${PEPPER_DEFAULT_CONTROL_PLANE:-http://10.0.2.2:4321}"
+
+mkdir -p "$OUT_DIR"
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
+
+echo "============================================================"
+echo "  PepperAi OS Image Builder (Alpine ${ALPINE_BRANCH} x86_64)"
+echo "  Reference Target: Lenovo IdeaPad 110-15ACL (80TJ / 4GB)"
+echo "============================================================"
+
+# ----------------------------------------------------------------------------
+# 1. Build 100% static musl Rust pepper-harnessd binary
+# ----------------------------------------------------------------------------
+echo "[1/6] Building 100% static musl pepper-harnessd..."
+if rustup target list --installed | grep -q '^x86_64-unknown-linux-musl$'; then
+  cargo build --release --target x86_64-unknown-linux-musl \
+    --manifest-path "${REPO_ROOT}/packages/harness-daemon/Cargo.toml"
+  HARNESS_BIN="${REPO_ROOT}/packages/harness-daemon/target/x86_64-unknown-linux-musl/release/pepper-harnessd"
+else
+  cargo build --release --manifest-path "${REPO_ROOT}/packages/harness-daemon/Cargo.toml"
+  HARNESS_BIN="${REPO_ROOT}/packages/harness-daemon/target/release/pepper-harnessd"
+fi
+cp "$HARNESS_BIN" "${OUT_DIR}/pepper-harnessd-linux-x86_64"
+chmod +x "${OUT_DIR}/pepper-harnessd-linux-x86_64"
+echo "      Built pepper-harnessd ($(du -h "${OUT_DIR}/pepper-harnessd-linux-x86_64" | awk '{print $1}'))"
+
+# ----------------------------------------------------------------------------
+# 2. Fetch Alpine static apk tool (rootless package resolver)
+# ----------------------------------------------------------------------------
+echo "[2/6] Fetching Alpine ${ALPINE_BRANCH} apk-tools-static..."
+curl -fsSL "${ALPINE_REPO}/x86_64/APKINDEX.tar.gz" -o "${WORK_DIR}/APKINDEX.tar.gz"
+APK_STATIC_VER="$(tar -xzO -f "${WORK_DIR}/APKINDEX.tar.gz" APKINDEX | awk '/^P:apk-tools-static$/ {getline; sub(/^V:/,""); print}')"
+curl -fsSL "${ALPINE_REPO}/x86_64/apk-tools-static-${APK_STATIC_VER}.apk" -o "${WORK_DIR}/apk-static.apk"
+mkdir -p "${WORK_DIR}/apk-bin"
+tar -xzf "${WORK_DIR}/apk-static.apk" -C "${WORK_DIR}/apk-bin" sbin/apk.static 2>/dev/null
+APK_BIN="${WORK_DIR}/apk-bin/sbin/apk.static"
+chmod +x "$APK_BIN"
+
+apk_install() {
+  local root_dir="$1"
+  shift
+  mkdir -p "${root_dir}"
+  "$APK_BIN" \
+    -X "$ALPINE_REPO" \
+    --arch x86_64 \
+    --allow-untrusted \
+    --no-scripts \
+    --no-chown \
+    --root "$root_dir" \
+    --initdb \
+    add "$@" >/dev/null
+}
+
+# ----------------------------------------------------------------------------
+# 3. Build Stage 1 RAM Harness SquashFS (stage1-harness.squashfs)
+# ----------------------------------------------------------------------------
+echo "[3/6] Building Stage 1 Pepper AI Harness rootfs & squashfs..."
+STAGE1_ROOT="${WORK_DIR}/stage1-root"
+apk_install "$STAGE1_ROOT" \
+  alpine-baselayout busybox musl curl jq ca-certificates-bundle
+
+# Create BusyBox applets symlinks inside Stage 1 rootfs without chroot
+mkdir -p "${STAGE1_ROOT}"/{bin,sbin,usr/bin,usr/sbin,usr/local/bin,proc,sys,dev,run/pepper/modules,tmp,etc}
+for applet in sh ash ls cat cp mv rm mkdir rmdir ln chmod mount umount ip awk sed grep sleep echo kill sync poweroff reboot sha256sum tar gzip hostname ps env; do
+  ln -sf /bin/busybox "${STAGE1_ROOT}/bin/${applet}"
+done
+ln -sf /bin/busybox "${STAGE1_ROOT}/sbin/poweroff"
+ln -sf /bin/busybox "${STAGE1_ROOT}/sbin/reboot"
+
+cp "${OUT_DIR}/pepper-harnessd-linux-x86_64" "${STAGE1_ROOT}/usr/local/bin/pepper-harnessd"
+cp "${SCRIPT_DIR}/stage1-harness/cage-kiosk.sh" "${STAGE1_ROOT}/usr/local/bin/cage-kiosk.sh"
+cp "${SCRIPT_DIR}/pepper-seed/pepper-hydrate.sh" "${STAGE1_ROOT}/usr/local/bin/pepper-hydrate.sh"
+cp "${SCRIPT_DIR}/stage1-harness/stage1-init.sh" "${STAGE1_ROOT}/sbin/init"
+chmod +x \
+  "${STAGE1_ROOT}/usr/local/bin/pepper-harnessd" \
+  "${STAGE1_ROOT}/usr/local/bin/cage-kiosk.sh" \
+  "${STAGE1_ROOT}/usr/local/bin/pepper-hydrate.sh" \
+  "${STAGE1_ROOT}/sbin/init"
+
+mksquashfs "$STAGE1_ROOT" "${OUT_DIR}/stage1-harness.squashfs" -comp zstd -noappend -quiet
+echo "      Built stage1-harness.squashfs ($(du -h "${OUT_DIR}/stage1-harness.squashfs" | awk '{print $1}'))"
+
+# ----------------------------------------------------------------------------
+# 4. Build Stage 0 Pepper Seed Kernel + Initramfs (with Lenovo 80TJ Wi-Fi/AMD firmware)
+# ----------------------------------------------------------------------------
+echo "[4/6] Building Stage 0 Pepper Seed kernel + initramfs (Lenovo 80TJ + generic x86_64)..."
+SEED_FULL="${WORK_DIR}/seed-full"
+apk_install "$SEED_FULL" \
+  alpine-baselayout busybox musl kmod curl jq ca-certificates-bundle \
+  wpa_supplicant iw wireless-regdb \
+  linux-lts \
+  linux-firmware-ath10k \
+  linux-firmware-rtlwifi \
+  linux-firmware-rtl_nic \
+  linux-firmware-radeon
+
+# Extract kernel
+cp "${SEED_FULL}/boot/vmlinuz-lts" "${OUT_DIR}/vmlinuz-pepper"
+KVER="$(basename "${SEED_FULL}"/lib/modules/*)"
+echo "      Alpine kernel: ${KVER} ($(du -h "${OUT_DIR}/vmlinuz-pepper" | awk '{print $1}'))"
+
+# Assemble lean initramfs keeping ONLY essential storage/net/Wi-Fi/GPU/audio/gamepad modules & firmware
+SEED_INIT="${WORK_DIR}/seed-initramfs"
+mkdir -p "${SEED_INIT}"/{bin,sbin,usr/bin,usr/sbin,usr/local/bin,usr/share/udhcpc,lib,usr/lib,etc/ssl/certs,proc,sys,dev,run/pepper,mnt/seed,mnt/stage1,mnt/newroot,tmp}
+
+# Copy userspace binaries & shared libraries
+cp -a "${SEED_FULL}/bin/busybox" "${SEED_INIT}/bin/busybox"
+cp -a "${SEED_FULL}/lib"/ld-musl-*.so* "${SEED_INIT}/lib/" 2>/dev/null || true
+cp -a "${SEED_FULL}/lib"/libc.musl-*.so* "${SEED_INIT}/lib/" 2>/dev/null || true
+cp -a "${SEED_FULL}/usr/lib"/*.so* "${SEED_INIT}/usr/lib/" 2>/dev/null || true
+cp -a "${SEED_FULL}/lib"/*.so* "${SEED_INIT}/lib/" 2>/dev/null || true
+for bin in /usr/bin/curl /usr/bin/jq /usr/sbin/wpa_supplicant /usr/sbin/wpa_passphrase /usr/sbin/iw /bin/kmod; do
+  if [ -e "${SEED_FULL}${bin}" ]; then
+    mkdir -p "${SEED_INIT}$(dirname "$bin")"
+    cp -a "${SEED_FULL}${bin}" "${SEED_INIT}${bin}"
+  fi
+done
+for kcmd in modprobe insmod rmmod lsmod depmod; do
+  ln -sf /bin/kmod "${SEED_INIT}/bin/${kcmd}"
+  ln -sf /bin/kmod "${SEED_INIT}/sbin/${kcmd}"
+done
+cp -a "${SEED_FULL}/etc/ssl" "${SEED_INIT}/etc/" 2>/dev/null || true
+cp -a "${SEED_FULL}/etc/ca-certificates"* "${SEED_INIT}/etc/" 2>/dev/null || true
+
+# BusyBox symlinks
+for applet in sh ash ls cat cp mv rm mkdir rmdir ln chmod mount umount switch_root ip udhcpc awk sed grep sleep echo kill sync poweroff reboot sha256sum tar gzip hostname mkswap swapon stty printf readlink dirname basename tr head tail cut find; do
+  ln -sf /bin/busybox "${SEED_INIT}/bin/${applet}"
+done
+ln -sf /bin/busybox "${SEED_INIT}/sbin/switch_root"
+ln -sf /bin/busybox "${SEED_INIT}/sbin/udhcpc"
+ln -sf /bin/busybox "${SEED_INIT}/sbin/ip"
+ln -sf /bin/busybox "${SEED_INIT}/sbin/poweroff"
+
+# Resolve exact transitive kernel module closure from Alpine's modules.dep
+# Guarantees ZERO missing symbol dependencies for Lenovo 80TJ (QCA9377, RTL8821AE, RTL8106E, Radeon R4, ALC235) + QEMU + modern PCs!
+MOD_SRC="${SEED_FULL}/lib/modules/${KVER}"
+MOD_DST="${SEED_INIT}/lib/modules/${KVER}"
+mkdir -p "${MOD_DST}"
+cp -a "${MOD_SRC}"/modules.builtin* "${MOD_SRC}/modules.order" "${MOD_DST}/" 2>/dev/null || true
+
+TARGET_MODULES="af_packet zram loop squashfs overlay vfat nls_cp437 nls_iso8859-1 nls_utf8 \
+  xhci_pci ehci_pci ohci_pci usb_storage uas sd_mod virtio_blk virtio_pci \
+  virtio_net r8169 e1000 e1000e \
+  ath10k_pci rtl8821ae iwlwifi iwlmvm rtw89_pci ath11k_pci \
+  drm_kms_helper radeon amdgpu virtio_gpu \
+  snd_hda_intel snd_hda_codec_realtek btusb hid_generic usbhid xpad"
+
+awk -v targets="$TARGET_MODULES" '
+  BEGIN {
+    n = split(targets, arr, /[ \t]+/)
+    for (i = 1; i <= n; i++) {
+      if (arr[i] != "") want_name[arr[i]] = 1
+    }
+  }
+  {
+    split($0, kv, ":")
+    mod = kv[1]
+    deps[mod] = kv[2]
+    # Extract normalized module basename (hyphens -> underscores, strip .ko*)
+    base = mod
+    sub(/^.*\//, "", base)
+    sub(/\.ko.*$/, "", base)
+    gsub(/-/, "_", base)
+    if (base in want_name) {
+      queue[++qlen] = mod
+      seen[mod] = 1
+    }
+  }
+  END {
+    for (idx = 1; idx <= qlen; idx++) {
+      cur = queue[idx]
+      print cur
+      m = split(deps[cur], darr, /[ \t]+/)
+      for (j = 1; j <= m; j++) {
+        d = darr[j]
+        if (d != "" && !(d in seen)) {
+          seen[d] = 1
+          queue[++qlen] = d
+        }
+      }
+    }
+  }
+' "${MOD_SRC}/modules.dep" > "${WORK_DIR}/modules.list"
+
+MOD_COUNT=0
+while IFS= read -r relmod; do
+  [ -n "$relmod" ] || continue
+  if [ -e "${MOD_SRC}/${relmod}" ]; then
+    mkdir -p "${MOD_DST}/$(dirname "$relmod")"
+    cp -a "${MOD_SRC}/${relmod}" "${MOD_DST}/${relmod}"
+    MOD_COUNT=$((MOD_COUNT + 1))
+  fi
+done < "${WORK_DIR}/modules.list"
+echo "      Resolved ${MOD_COUNT} exact kernel modules (full dependency closure)"
+
+# Copy targeted firmware (Lenovo 80TJ QCA9377, RTL8821AE, RTL8106E, Radeon Mullins/Kabini/Bonaire, 5GHz regulatory.db)
+mkdir -p "${SEED_INIT}/lib/firmware"
+for fw in ath10k/QCA9377 rtlwifi rtl_nic radeon regulatory.db regulatory.db.p7s; do
+  if [ -e "${SEED_FULL}/lib/firmware/${fw}" ]; then
+    mkdir -p "${SEED_INIT}/lib/firmware/$(dirname "$fw")"
+    cp -a "${SEED_FULL}/lib/firmware/${fw}" "${SEED_INIT}/lib/firmware/${fw}"
+  fi
+done
+
+# Regenerate clean modules.dep / modules.alias for the resolved module tree
+export PATH="/usr/sbin:/sbin:${PATH}"
+if command -v depmod >/dev/null 2>&1; then
+  depmod -b "$SEED_INIT" "$KVER"
+else
+  cp -a "${MOD_SRC}"/modules.dep* "${MOD_SRC}"/modules.alias* "${MOD_DST}/" 2>/dev/null || true
+fi
+
+# Install Stage 0 scripts
+cp "${SCRIPT_DIR}/pepper-seed/init" "${SEED_INIT}/init"
+cp "${SCRIPT_DIR}/pepper-seed/wifi-setup.sh" "${SEED_INIT}/usr/local/bin/wifi-setup.sh"
+cp "${SCRIPT_DIR}/pepper-seed/pepper-hydrate.sh" "${SEED_INIT}/usr/local/bin/pepper-hydrate.sh"
+cp "${SCRIPT_DIR}/pepper-seed/udhcpc.script" "${SEED_INIT}/usr/share/udhcpc/default.script"
+chmod +x \
+  "${SEED_INIT}/init" \
+  "${SEED_INIT}/usr/local/bin/wifi-setup.sh" \
+  "${SEED_INIT}/usr/local/bin/pepper-hydrate.sh" \
+  "${SEED_INIT}/usr/share/udhcpc/default.script"
+
+(
+  cd "$SEED_INIT"
+  find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > "${OUT_DIR}/initramfs-stage1.img"
+)
+echo "      Built initramfs-stage1.img ($(du -h "${OUT_DIR}/initramfs-stage1.img" | awk '{print $1}'))"
+
+# ----------------------------------------------------------------------------
+# 5. Build Flashable UEFI GPT + FAT32 USB Disk Image (pepper-seed-80tj-x86_64.img)
+# ----------------------------------------------------------------------------
+echo "[5/6] Building flashable UEFI GPT FAT32 USB image (rootless via GRUB2 + mtools)..."
+
+GRUB_MENU="${WORK_DIR}/pepper-menu.cfg"
+cat <<EOF > "$GRUB_MENU"
+set timeout=2
+set default=0
+
+menuentry "PepperAi Console OS (Lenovo IdeaPad 110 80TJ / Standard Wi-Fi & LAN)" {
+    insmod gzio
+    insmod linux
+    linux /boot/vmlinuz-lts console=tty1 console=ttyS0,115200 pepper.mode=pepper-seed-wifi pepper.control_plane=${DEFAULT_CONTROL_PLANE}
+    initrd /boot/initramfs-pepper-seed.img
+}
+
+menuentry "PepperAi Automated QEMU Self-Test" {
+    insmod gzio
+    insmod linux
+    linux /boot/vmlinuz-lts console=ttyS0,115200 pepper.mode=qemu-dev pepper.selftest=1 pepper.control_plane=http://10.0.2.2:4321
+    initrd /boot/initramfs-pepper-seed.img
+}
+
+menuentry "PepperAi Safe Graphics Mode (nomodeset)" {
+    insmod gzio
+    insmod linux
+    linux /boot/vmlinuz-lts nomodeset console=tty1 pepper.mode=pepper-seed-wifi pepper.control_plane=${DEFAULT_CONTROL_PLANE}
+    initrd /boot/initramfs-pepper-seed.img
+}
+EOF
+
+# Build standalone UEFI x86_64 GRUB bootloader that explicitly loads GPT/FAT modules
+# and searches by /boot/grub/pepper-menu.cfg (avoids memdisk/grub.cfg self-recursion!)
+EMBED_GRUB="${WORK_DIR}/embed-grub.cfg"
+cat <<'EOF' > "$EMBED_GRUB"
+insmod part_gpt
+insmod part_msdos
+insmod fat
+insmod search_fs_file
+insmod configfile
+insmod linux
+insmod normal
+search --no-floppy --file --set=root /boot/grub/pepper-menu.cfg
+configfile ($root)/boot/grub/pepper-menu.cfg
+EOF
+
+grub-mkstandalone \
+  --format=x86_64-efi \
+  --output="${WORK_DIR}/BOOTX64.EFI" \
+  --locales="" \
+  --fonts="" \
+  "boot/grub/grub.cfg=${EMBED_GRUB}"
+
+# User-editable Windows Notepad files placed on the root of the FAT32 USB drive
+cat <<EOF > "${WORK_DIR}/pepper-config.env"
+# PepperAi Thin-Client Configuration (Editable in Windows Notepad!)
+# Point this to your hosted PepperAi Control Plane URL or home LAN IP:
+PEPPER_CONTROL_PLANE=${DEFAULT_CONTROL_PLANE}
+EOF
+
+cat <<'EOF' > "${WORK_DIR}/pepper-wifi.conf.example"
+# Rename this file to "pepper-wifi.conf" (remove .example) to auto-join your home Wi-Fi!
+# Works on Lenovo IdeaPad 110 (80TJ) QCA9377 & RTL8821AE 5GHz/2.4GHz Wi-Fi.
+WIFI_SSID="YourHomeWiFiName"
+WIFI_PSK="YourWiFiPassword"
+EOF
+
+cat <<'EOF' > "${WORK_DIR}/README_LENOVO_80TJ.txt"
+============================================================
+  PepperAi Console OS — Lenovo IdeaPad 110 (80TJ) USB Guide
+============================================================
+1. OPTIONAL WI-FI SETUP (in Windows Notepad right now!):
+   - Rename "pepper-wifi.conf.example" -> "pepper-wifi.conf"
+   - Enter your home Wi-Fi name and password.
+   - Edit "pepper-config.env" with your PepperAi Control Plane URL.
+
+2. NON-DESTRUCTIVE BOOT (keeps Windows 10 100% untouched!):
+   - Power off the Lenovo IdeaPad 110 completely.
+   - Keep this USB stick plugged into the left-side USB port.
+   - Press the recessed NOVO pinhole button (left side near power/HDMI).
+   - First time only: BIOS Setup -> Security -> Secure Boot: Disabled
+     -> Boot -> USB Boot: Enabled -> F10 Save.
+   - Press NOVO button -> Boot Menu -> select this USB drive!
+
+3. RETURNING TO WINDOWS 10:
+   - Simply unplug this USB stick and turn the laptop on normally.
+============================================================
+EOF
+
+# Size the FAT32 partition cleanly to fit kernel + initramfs + GRUB + headroom
+KERNEL_KB="$(du -sk "${OUT_DIR}/vmlinuz-pepper" | awk '{print $1}')"
+INITRD_KB="$(du -sk "${OUT_DIR}/initramfs-stage1.img" | awk '{print $1}')"
+PART_MB=$(( (KERNEL_KB + INITRD_KB) / 1024 + 32 ))
+[ "$PART_MB" -lt 96 ] && PART_MB=96
+DISK_MB=$(( PART_MB + 4 ))
+
+FAT_IMG="${WORK_DIR}/esp.fat"
+DISK_IMG="${OUT_DIR}/pepper-seed-80tj-x86_64.img"
+
+truncate -s "${PART_MB}M" "$FAT_IMG"
+mkfs.fat -F 32 -n PEPPERSEED "$FAT_IMG" >/dev/null
+
+mmd -i "$FAT_IMG" ::/EFI ::/EFI/BOOT ::/boot ::/boot/grub
+mcopy -i "$FAT_IMG" "${WORK_DIR}/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
+mcopy -i "$FAT_IMG" "$GRUB_MENU" ::/boot/grub/pepper-menu.cfg
+mcopy -i "$FAT_IMG" "${OUT_DIR}/vmlinuz-pepper" ::/boot/vmlinuz-lts
+mcopy -i "$FAT_IMG" "${OUT_DIR}/initramfs-stage1.img" ::/boot/initramfs-pepper-seed.img
+mcopy -i "$FAT_IMG" "${WORK_DIR}/pepper-config.env" ::/pepper-config.env
+mcopy -i "$FAT_IMG" "${WORK_DIR}/pepper-wifi.conf.example" ::/pepper-wifi.conf.example
+mcopy -i "$FAT_IMG" "${WORK_DIR}/README_LENOVO_80TJ.txt" ::/README_LENOVO_80TJ.txt
+
+# Wrap FAT32 ESP inside a clean GPT disk image (partition starts at 1MiB = sector 2048)
+truncate -s "${DISK_MB}M" "$DISK_IMG"
+parted -s "$DISK_IMG" \
+  mklabel gpt \
+  mkpart PEPPERSEED fat32 1MiB "$((PART_MB + 1))MiB" \
+  set 1 esp on
+dd if="$FAT_IMG" of="$DISK_IMG" bs=1M seek=1 conv=notrunc status=none
+
+gzip -9 -c "$DISK_IMG" > "${OUT_DIR}/pepper-seed-80tj-x86_64.img.gz"
+
+# ----------------------------------------------------------------------------
+# 6. Generate SHA256SUMS.txt
+# ----------------------------------------------------------------------------
+echo "[6/6] Computing SHA256SUMS.txt..."
+(
+  cd "$OUT_DIR"
+  sha256sum \
+    pepper-seed-80tj-x86_64.img.gz \
+    stage1-harness.squashfs \
+    vmlinuz-pepper \
+    initramfs-stage1.img \
+    pepper-harnessd-linux-x86_64 > SHA256SUMS.txt
+)
+
+echo ""
+echo "============================================================"
+echo "  PepperAi OS Build Complete!"
+echo "============================================================"
+ls -lh "$OUT_DIR"
+cat "${OUT_DIR}/SHA256SUMS.txt"

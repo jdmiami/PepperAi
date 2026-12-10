@@ -275,6 +275,49 @@ export class HouseholdStore {
     this.save();
   }
 
+  addProfile(input: {
+    name: string;
+    age: number;
+    ageTier: KidProfile['ageTier'];
+    avatarEmoji: string;
+    avatarColor: string;
+    pin: KidProfile['pin'];
+    dailyLimitMinutes?: number;
+    bedtimeHour?: number;
+  }): KidProfile {
+    const id = `kid-${input.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${crypto.randomBytes(2).toString('hex')}`;
+    const defaultApproved =
+      input.ageTier === 'explorer'
+        ? ['pixel-sketch', 'math-rocket', 'story-studio', 'scratch-lab', 'minecraft-shaders']
+        : ['pixel-sketch', 'math-rocket', 'story-studio', 'scratch-lab', 'safe-explorer', 'minecraft-shaders', 'blender-3d-maker'];
+
+    const profile: KidProfile = {
+      id,
+      name: input.name.trim(),
+      age: Math.max(4, Math.min(99, input.age)),
+      ageTier: input.ageTier,
+      avatarEmoji: input.avatarEmoji || '🚀',
+      avatarColor: input.avatarColor || '#0E8F90',
+      pin: input.pin.length === 4 ? input.pin : ['triangle', 'circle', 'square', 'star'],
+      dailyLimitMinutes: input.dailyLimitMinutes ?? (input.ageTier === 'explorer' ? 90 : 120),
+      usedMinutesToday: 0,
+      bedtimeHour: input.bedtimeHour ?? (input.ageTier === 'explorer' ? 21 : 22),
+      approvedAppIds: defaultApproved,
+      blockedAppIds: [],
+      favoriteTheme: 'sunny-arcade'
+    };
+
+    this.state.profiles.splice(Math.max(0, this.state.profiles.length - 1), 0, profile);
+    this.addActivity({
+      kidId: profile.id,
+      kidName: profile.name,
+      kind: 'login',
+      summary: `Parent added new ${profile.ageTier} profile for ${profile.name} (age ${profile.age}).`
+    });
+    this.save();
+    return profile;
+  }
+
   updateProfileLimits(kidId: string, updates: Partial<Pick<KidProfile, 'dailyLimitMinutes' | 'bedtimeHour' | 'approvedAppIds' | 'blockedAppIds'>>): KidProfile | null {
     const profile = this.getProfile(kidId);
     if (!profile) return null;

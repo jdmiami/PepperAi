@@ -250,6 +250,13 @@ export function ParentDashboard({ onBackToConsole }: ParentDashboardProps) {
                 </div>
               ))}
           </div>
+
+          <AddKidInlineForm
+            onCreated={async (name) => {
+              setNotice(`Created profile for ${name}! Default PIN: ▲ ● ■ ★`);
+              await load();
+            }}
+          />
         </section>
 
         {/* Active VM Sessions & Paired Devices */}
@@ -390,5 +397,83 @@ export function ParentDashboard({ onBackToConsole }: ParentDashboardProps) {
         </div>
       </section>
     </main>
+  );
+}
+
+function AddKidInlineForm({ onCreated }: { onCreated: (name: string) => Promise<void> }) {
+  const [name, setName] = useState('');
+  const [age, setAge] = useState('8');
+  const [emoji, setEmoji] = useState('🚀');
+  const [saving, setSaving] = useState(false);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim() || saving) return;
+    setSaving(true);
+    try {
+      const numericAge = Math.max(4, Math.min(17, Number(age) || 8));
+      const ageTier = numericAge <= 8 ? 'explorer' : numericAge <= 12 ? 'builder' : 'teen';
+      await pepperApi.addKidProfile({
+        name: name.trim(),
+        age: numericAge,
+        ageTier,
+        avatarEmoji: emoji,
+        pin: ['triangle', 'circle', 'square', 'star']
+      });
+      const createdName = name.trim();
+      setName('');
+      await onCreated(createdName);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <form
+      onSubmit={(e) => void submit(e)}
+      style={{
+        marginTop: 14,
+        paddingTop: 14,
+        borderTop: '1px solid var(--border-subtle)',
+        display: 'flex',
+        gap: 8,
+        flexWrap: 'wrap',
+        alignItems: 'center'
+      }}
+    >
+      <select
+        aria-label="Avatar"
+        value={emoji}
+        onChange={(e) => setEmoji(e.target.value)}
+        className="pepper-input"
+        style={{ minWidth: 66, flex: '0 0 auto', padding: '9px 10px' }}
+      >
+        <option value="🚀">🚀</option>
+        <option value="🦄">🦄</option>
+        <option value="🐼">🐼</option>
+        <option value="🤖">🤖</option>
+        <option value="🐉">🐉</option>
+      </select>
+      <input
+        className="pepper-input"
+        style={{ minWidth: 130, padding: '9px 12px', fontSize: '0.88rem' }}
+        placeholder="Add kid name..."
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+      />
+      <input
+        type="number"
+        min="4"
+        max="17"
+        className="pepper-input"
+        style={{ width: 72, minWidth: 72, flex: '0 0 auto', padding: '9px 10px', fontSize: '0.88rem' }}
+        value={age}
+        onChange={(e) => setAge(e.target.value)}
+        aria-label="Kid age"
+      />
+      <button className="btn btn-teal" style={{ padding: '9px 14px', fontSize: '0.84rem' }} type="submit" disabled={saving || !name.trim()}>
+        + Add Kid
+      </button>
+    </form>
   );
 }

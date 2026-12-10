@@ -88,7 +88,8 @@ export class GpuAiProvider implements VmProviderAdapter {
         env: {
           PEPPER_SESSION_ID: req.sessionId,
           PEPPER_APP_ID: req.app.id,
-          PEPPER_SAVES_URI: req.saveManifest.storageUri
+          PEPPER_SAVES_URI: req.saveManifest.storageUri,
+          ...(req.wireguardConfigB64 ? { PEPPER_WG_CONFIG_B64: req.wireguardConfigB64 } : {})
         }
       };
 
