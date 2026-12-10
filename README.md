@@ -102,11 +102,11 @@ pnpm test
 pnpm test:rust
 ```
 
-### 3. Build Flashable UEFI USB Image (`pepper-seed-80tj-x86_64.img.gz`) & Verify in QEMU
+### 3. Build Flashable UEFI USB Images (`pepper-full` All-in-One & `pepper-seed` Netboot) & Verify in QEMU
 
 ```bash
-# Build real flashable 40 MB UEFI USB image + 6 MB Stage 1 SquashFS + 577 KB static musl daemon (rootless!)
-./os/netboot/build-os-images.sh
+# Build flashable UEFI USB images (pepper-full-80tj-x86_64.img.gz with full 292MB GUI OS baked in + pepper-seed netboot stub)
+./os/netboot/build-os-images.sh --with-gui
 
 # Boot-test Stage 0 -> Stage 1 online hydration & SHA-256 verification inside QEMU
 ./os/netboot/qemu/qemu-boot.sh --selftest
@@ -115,17 +115,18 @@ pnpm test:rust
 docker build -f os/netboot/ipxe/Dockerfile.ipxe --output os/netboot/out os/netboot/ipxe
 ```
 
-### 4. Deploy Control Plane (Docker / Fly.io / Render)
+### 4. Deploy Control Plane (Free Render / Hugging Face / Home PC + Cloudflare / Fly.io)
 
 ```bash
 # Self-host Control Plane + Console UI + Netboot Asset Server on port 4321
 docker compose up --build
 
-# Or deploy to Fly.io / Render using the included fly.toml or render.yaml
+# Or deploy free to Render (render.yaml uses PEPPER_OS_CDN_URL to point Stage 0 to GitHub Releases / Cloudflare R2)
+# Or deploy to Fly.io using fly.toml:
 fly launch --copy-config
 ```
 
-Pre-built flashable USB images (`pepper-seed-80tj-x86_64.img.gz`) and checksums (`SHA256SUMS.txt`) are published on [GitHub Releases](https://github.com/jdmiami/PepperAi/releases).
+Pre-built flashable USB images — **both** **`pepper-full-80tj-x86_64.img.gz`** (all-in-one USB with the entire `292 MB` Graphical Stage 1 OS baked in) and **`pepper-seed-80tj-x86_64.img.gz`** (~40 MB netboot seed) — plus `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/jdmiami/PepperAi/releases).
 
 ---
 
