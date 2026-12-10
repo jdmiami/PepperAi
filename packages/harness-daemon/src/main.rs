@@ -2,6 +2,7 @@ mod config;
 mod http_client;
 mod hydrator;
 mod launcher;
+mod mini_browser;
 mod network;
 mod sha256;
 
@@ -9,6 +10,7 @@ use config::HarnessConfig;
 use http_client::{http_get_bytes, http_post_json};
 use hydrator::ModuleHydrator;
 use launcher::plan_stream_launch;
+use mini_browser::{detect_stage1_profile, gui_kiosk_available, open_mini_browser};
 use network::probe_host;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -19,6 +21,8 @@ fn json_escape(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
 }
 
 fn write_json(stream: &mut TcpStream, status: &str, body: &str) {
@@ -37,12 +41,26 @@ fn extract_json_field(body: &str, key: &str) -> Option<String> {
     let rest = &body[idx + needle.len()..];
     let colon = rest.find(':')?;
     let after = rest[colon + 1..].trim_start();
-    if let Some(stripped) = after.strip_prefix('"') {
-        let end = stripped.find('"')?;
-        Some(stripped[..end].to_string())
-    } else {
-        None
+    let stripped = after.strip_prefix('"')?;
+
+    let mut out = String::new();
+    let mut chars = stripped.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
     }
+    None
 }
 
 fn announce_online_to_control_plane(cfg: &HarnessConfig) {
@@ -130,6 +148,8 @@ fn handle_client(
         ("GET", "/status") => {
             let probe = probe_host(&cfg.control_plane_url);
             let loaded_count = hydrator.lock().map(|h| h.list().len()).unwrap_or(0);
+            let gui_available = gui_kiosk_available();
+            let stage1_profile = detect_stage1_profile(gui_available);
             let ifaces_json = probe
                 .interfaces
                 .iter()
@@ -141,7 +161,7 @@ fn handle_client(
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "null".to_string());
             let json = format!(
-                r#"{{"deviceId":"{}","controlPlaneUrl":"{}","online":{},"latencyMs":{},"bootMode":"{}","cpuCores":{},"cpuModel":"{}","memoryTotalMb":{},"interfaces":[{}],"hydratedModuleCount":{}}}"#,
+                r#"{{"deviceId":"{}","controlPlaneUrl":"{}","online":{},"latencyMs":{},"bootMode":"{}","cpuCores":{},"cpuModel":"{}","memoryTotalMb":{},"interfaces":[{}],"hydratedModuleCount":{},"guiKioskAvailable":{},"stage1Profile":"{}"}}"#,
                 json_escape(&cfg.device_id),
                 json_escape(&cfg.control_plane_url),
                 probe.online,
@@ -151,7 +171,9 @@ fn handle_client(
                 json_escape(&probe.cpu_model),
                 probe.memory_total_mb,
                 ifaces_json,
-                loaded_count
+                loaded_count,
+                gui_available,
+                stage1_profile
             );
             write_json(&mut stream, "200 OK", &json);
         }
@@ -231,6 +253,29 @@ fn handle_client(
             );
             write_json(&mut stream, "200 OK", &json);
         }
+        ("POST", "/mini-browser/open") => {
+            let raw_url = extract_json_field(body, "url").unwrap_or_default();
+            match open_mini_browser(&raw_url) {
+                Ok(outcome) => {
+                    let json = format!(
+                        r#"{{"launched":{},"url":"{}","mode":"{}","note":"{}"}}"#,
+                        outcome.launched,
+                        json_escape(&outcome.url),
+                        outcome.mode,
+                        json_escape(&outcome.note)
+                    );
+                    write_json(&mut stream, "200 OK", &json);
+                }
+                Err(err) => {
+                    let json = format!(
+                        r#"{{"launched":false,"url":"","mode":"browser-fallback","error":"{}","note":"{}"}}"#,
+                        json_escape(&err),
+                        json_escape(&err)
+                    );
+                    write_json(&mut stream, "400 Bad Request", &json);
+                }
+            }
+        }
         _ => {
             write_json(
                 &mut stream,
@@ -261,3 +306,102 @@ fn main() {
         thread::spawn(move || handle_client(stream, cfg, hydrator));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn send_request(req: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral test port");
+        let addr = listener.local_addr().unwrap();
+        let cfg = Arc::new(HarnessConfig {
+            control_plane_url: "http://127.0.0.1:1".to_string(),
+            bind_addr: addr.to_string(),
+            modules_dir: PathBuf::from("/tmp/pepperai-main-test-modules"),
+            device_id: "test-device".to_string(),
+        });
+        let hydrator = Arc::new(Mutex::new(ModuleHydrator::new(cfg.modules_dir.clone())));
+
+        let server_handle = thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                handle_client(stream, cfg, hydrator);
+            }
+        });
+
+        let mut client = TcpStream::connect(addr).expect("connect to test handler");
+        client.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        let _ = server_handle.join();
+        resp
+    }
+
+    #[test]
+    fn extracts_escaped_json_url_fields() {
+        let body = r#"{"url":"https:\/\/chatgpt.com\/?model=auto"}"#;
+        assert_eq!(
+            extract_json_field(body, "url"),
+            Some("https://chatgpt.com/?model=auto".to_string())
+        );
+    }
+
+    #[test]
+    fn status_reports_gui_kiosk_and_stage1_profile() {
+        let resp = send_request("GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(resp.contains("\"guiKioskAvailable\":"));
+        assert!(
+            resp.contains("\"stage1Profile\":\"gui\"")
+                || resp.contains("\"stage1Profile\":\"headless\"")
+        );
+    }
+
+    #[test]
+    fn mini_browser_open_route_validates_and_returns_structured_json() {
+        let valid_body = r#"{"url":"https://chatgpt.com"}"#;
+        let valid_req = format!(
+            "POST /mini-browser/open HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            valid_body.len(),
+            valid_body
+        );
+        let valid_resp = send_request(&valid_req);
+        assert!(valid_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(valid_resp.contains("\"url\":\"https://chatgpt.com\""));
+        assert!(
+            valid_resp.contains("\"mode\":\"browser-fallback\"")
+                || valid_resp.contains("\"mode\":\"chromium-kiosk-popup\"")
+        );
+
+        let evil_body = r#"{"url":"javascript:alert(1)"}"#;
+        let evil_req = format!(
+            "POST /mini-browser/open HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            evil_body.len(),
+            evil_body
+        );
+        let evil_resp = send_request(&evil_req);
+        assert!(evil_resp.starts_with("HTTP/1.1 400 Bad Request"));
+        assert!(evil_resp.contains("\"launched\":false"));
+
+        let file_body = r#"{"url":"file:///etc/passwd"}"#;
+        let file_req = format!(
+            "POST /mini-browser/open HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            file_body.len(),
+            file_body
+        );
+        let file_resp = send_request(&file_req);
+        assert!(file_resp.starts_with("HTTP/1.1 400 Bad Request"));
+        assert!(file_resp.contains("\"launched\":false"));
+
+        let shell_body = r#"{"url":"https://chatgpt.com;rm -rf /"}"#;
+        let shell_req = format!(
+            "POST /mini-browser/open HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            shell_body.len(),
+            shell_body
+        );
+        let shell_resp = send_request(&shell_req);
+        assert!(shell_resp.starts_with("HTTP/1.1 400 Bad Request"));
+        assert!(shell_resp.contains("\"launched\":false"));
+    }
+}
+

@@ -36,17 +36,19 @@ export class HomelabProvider implements VmProviderAdapter {
       streamProtocol: req.app.streamProtocol,
       streamEndpoint: {
         protocol: req.app.streamProtocol,
-        url: !isTier0 && customWebRtc ? customWebRtc : undefined,
+        url: req.app.webAppUrl || (!isTier0 && customWebRtc ? customWebRtc : undefined),
         host: !isTier0 && customSunshine ? customSunshine : '127.0.0.1',
         port: req.app.streamProtocol === 'moonlight-wireguard' ? 47989 : undefined,
         fpsTarget: isTier0 ? 60 : 120,
         resolution: '1920x1080',
         latencyMs: isTier0 ? 2 : 5,
-        mode: customWebRtc || customSunshine ? 'live' : 'interactive-sandbox'
+        mode: req.app.webAppUrl || customWebRtc || customSunshine ? 'live' : 'interactive-sandbox'
       },
-      bootstrapNote: isTier0
-        ? 'Loaded Tier 0 module directly into thin-client RAM ($0/hr).'
-        : 'Connected to zero-cost Homelab / Local Sandbox target.'
+      bootstrapNote: req.app.webAppUrl
+        ? `Opened instant Tier 0 Web App (${req.app.webAppUrl}) directly in thin-client browser ($0/hr).`
+        : isTier0
+          ? 'Loaded Tier 0 module directly into thin-client RAM ($0/hr).'
+          : 'Connected to zero-cost Homelab / Local Sandbox target.'
     };
   }
 

@@ -34,6 +34,9 @@ export class WindowsGpuProvider implements VmProviderAdapter {
 
   async provision(req: ProvisionRequest): Promise<ProvisionedVm> {
     const instanceId = `win-gpu-${crypto.randomBytes(4).toString('hex')}`;
+    const installNote = req.installEnv?.PEPPER_INSTALL_SOURCE
+      ? ` Dynamic Windows installer queued (${req.installEnv.PEPPER_INSTALL_SOURCE}: ${req.installEnv.PEPPER_INSTALL_REF}).`
+      : '';
     return {
       providerId: 'windows-gpu',
       instanceId,
@@ -50,7 +53,7 @@ export class WindowsGpuProvider implements VmProviderAdapter {
         mode: 'interactive-sandbox'
       },
       bootstrapNote:
-        'Windows 11 GPU VM hydrated with bootstrap-windows.ps1 (Sunshine NVENC + WireGuard + ViGEmBus + rclone saves).'
+        `Windows 11 GPU VM hydrated with bootstrap-windows.ps1 (Sunshine NVENC + WireGuard + ViGEmBus + rclone saves).${installNote}`
     };
   }
 

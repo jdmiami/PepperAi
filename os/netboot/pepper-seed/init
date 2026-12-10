@@ -2,11 +2,11 @@
 # PepperAi Stage 0 — "Pepper Seed" Micro-Kernel Init (UEFI USB / Netboot Stub)
 # Target: Any x86_64 PC including Lenovo IdeaPad 110-15ACL (80TJ: A6-7310, 4GB RAM)
 # Flow:
-#   1. Mount proc/sys/dev/tmpfs & enable 1.5GB zstd zram on <=4GB RAM systems
+#   1. Mount proc/sys/dev/tmpfs (70% RAM) & enable 2GB zstd zram on <=4GB RAM systems
 #   2. Load storage, Wi-Fi (QCA9377/RTL8821AE/Intel), Ethernet, AMD/Intel GPU & gamepad drivers
 #   3. Read optional pepper-config.env & pepper-wifi.conf from PEPPERSEED FAT32 USB partition
 #   4. Bring up Ethernet or Wi-Fi -> probe Control Plane online
-#   5. Stream Stage 1 Pepper AI Harness squashfs into tmpfs RAM -> verify SHA-256 -> switch_root!
+#   5. Stream Stage 1 GUI Kiosk (or headless fallback) squashfs into tmpfs RAM -> verify SHA-256 -> switch_root!
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -15,18 +15,20 @@ mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 hostname pepperai-thin 2>/dev/null || true
 mkdir -p /run/pepper /mnt/seed /mnt/stage1 /mnt/newroot /etc
-# Cap tmpfs at 50% RAM so 4GB laptops (~3.4GB usable after APU VRAM) keep ample decode headroom
-mount -t tmpfs -o size=50% tmpfs /run/pepper
+# Size tmpfs at 70% RAM so stage1-gui.squashfs fits comfortably in RAM alongside 2GB zram without touching HDD
+mount -t tmpfs -o size=70% tmpfs /run/pepper
 
 PEPPER_CONTROL_PLANE="http://10.0.2.2:4321"
 PEPPER_MODE="pepper-seed-wifi"
 PEPPER_SELFTEST="0"
+PEPPER_STAGE1_PROFILE="gui"
 
 # shellcheck disable=SC2013
 for arg in $(cat /proc/cmdline); do
   case "$arg" in
     pepper.control_plane=*) PEPPER_CONTROL_PLANE="${arg#pepper.control_plane=}" ;;
     pepper.mode=*) PEPPER_MODE="${arg#pepper.mode=}" ;;
+    pepper.stage1_profile=*) PEPPER_STAGE1_PROFILE="${arg#pepper.stage1_profile=}" ;;
     pepper.selftest=1) PEPPER_SELFTEST="1" ;;
   esac
 done
@@ -55,15 +57,15 @@ fi
 # Give USB / PCI devices a brief moment to settle
 sleep 1
 
-# 2. Enable compressed zstd zram swap on <=4GB RAM systems (keeps slow 5400rpm HDD 100% idle!)
+# 2. Enable 2GB compressed zstd zram swap on <=4GB RAM systems (keeps slow 5400rpm HDD 100% idle!)
 MEM_KB="$(awk '/MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 4194304)"
 if [ "$MEM_KB" -le 4500000 ] && [ -e /sys/block/zram0/disksize ]; then
   echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null || true
-  echo 1536M > /sys/block/zram0/disksize 2>/dev/null || true
+  echo 2048M > /sys/block/zram0/disksize 2>/dev/null || true
   if mkswap /dev/zram0 >/dev/null 2>&1; then
     swapon -p 100 /dev/zram0 2>/dev/null || true
   fi
-  echo "[PepperSeed] Enabled 1.5GB zstd zram for 4GB RAM profile (internal HDD stays untouched)"
+  echo "[PepperSeed] Enabled 2GB zstd zram for 4GB RAM profile (internal HDD stays untouched)"
 fi
 
 # 3. Read optional user-editable config from PEPPERSEED FAT32 USB partition
@@ -85,14 +87,13 @@ for dev in /dev/sd*1 /dev/vd*1 /dev/nvme*p1 /dev/mmcblk*p1 /dev/sda /dev/vda; do
   fi
 done
 
-# Persist resolved runtime config for Stage 1 after switch_root
-{
-  echo "PEPPER_CONTROL_PLANE='${PEPPER_CONTROL_PLANE}'"
-  echo "PEPPER_MODE='${PEPPER_MODE}'"
-  echo "PEPPER_SELFTEST='${PEPPER_SELFTEST}'"
-} > /run/pepper/runtime.env
+# Force fast headless Stage 1 image during automated QEMU/CI selftest
+if [ "$PEPPER_SELFTEST" = "1" ]; then
+  PEPPER_STAGE1_PROFILE="headless"
+fi
 
 echo "[PepperSeed] Control Plane: ${PEPPER_CONTROL_PLANE}"
+echo "[PepperSeed] Stage 1 Profile: ${PEPPER_STAGE1_PROFILE}"
 
 # 4. Bring up Ethernet first; fall back to Wi-Fi joiner if no wired link
 ip link set lo up 2>/dev/null || true
@@ -129,25 +130,31 @@ until curl -fsSL --connect-timeout 4 "$MANIFEST_URL" -o /run/pepper/boot-manifes
   sleep 2
 done
 
-STAGE1_URL="$(jq -r '.stage1.harnessSquashfsUrl' /run/pepper/boot-manifest.json)"
-STAGE1_SHA="$(jq -r '.stage1.harnessSha256' /run/pepper/boot-manifest.json)"
-echo "[PepperSeed] Online! Streaming Stage 1 Pepper AI Harness from ${STAGE1_URL}..."
-curl -fSL "$STAGE1_URL" -o /run/pepper/stage1-harness.squashfs
-
-# 6. Cryptographic SHA-256 verification before mounting in RAM
-if [ -n "$STAGE1_SHA" ] && [ "$STAGE1_SHA" != "null" ]; then
-  ACTUAL_SHA="$(sha256sum /run/pepper/stage1-harness.squashfs | awk '{print $1}')"
-  if [ "$ACTUAL_SHA" != "$STAGE1_SHA" ]; then
-    echo "[PepperSeed] ERROR: Stage 1 SHA-256 mismatch! Expected $STAGE1_SHA got $ACTUAL_SHA"
-    [ "$PEPPER_SELFTEST" = "1" ] && poweroff -f
-    exec /bin/sh
-  fi
-  echo "[PepperSeed] SHA-256 verified: ${ACTUAL_SHA}"
+# 6. Stream Stage 1 squashfs (GUI first when PEPPER_STAGE1_PROFILE=gui, graceful fallback to headless) + SHA-256 verify
+STAGE1_SQFS="/run/pepper/stage1.squashfs"
+export PEPPER_SELFTEST PEPPER_STAGE1_PROFILE
+if ! PEPPER_BOOT_MANIFEST=/run/pepper/boot-manifest.json \
+  /usr/local/bin/pepper-hydrate.sh --stage1 "$PEPPER_CONTROL_PLANE" "$STAGE1_SQFS" "$PEPPER_STAGE1_PROFILE"; then
+  echo "[PepperSeed] ERROR: Failed to hydrate or verify Stage 1 squashfs!"
+  [ "$PEPPER_SELFTEST" = "1" ] && poweroff -f
+  exec /bin/sh
 fi
+
+if [ -f /run/pepper/stage1.resolved-profile ]; then
+  PEPPER_STAGE1_PROFILE="$(cat /run/pepper/stage1.resolved-profile 2>/dev/null || echo "$PEPPER_STAGE1_PROFILE")"
+fi
+
+# Persist resolved runtime config for Stage 1 after switch_root
+{
+  echo "PEPPER_CONTROL_PLANE='${PEPPER_CONTROL_PLANE}'"
+  echo "PEPPER_MODE='${PEPPER_MODE}'"
+  echo "PEPPER_SELFTEST='${PEPPER_SELFTEST}'"
+  echo "PEPPER_STAGE1_PROFILE='${PEPPER_STAGE1_PROFILE}'"
+} > /run/pepper/runtime.env
 
 # 7. Mount Stage 1 squashfs + writable tmpfs overlay and switch_root straight into Stage 1!
 mkdir -p /run/pepper/upper /run/pepper/work /run/pepper/modules
-mount -t squashfs -o loop,ro /run/pepper/stage1-harness.squashfs /mnt/stage1
+mount -t squashfs -o loop,ro "$STAGE1_SQFS" /mnt/stage1
 mount -t overlay overlay \
   -o lowerdir=/mnt/stage1,upperdir=/run/pepper/upper,workdir=/run/pepper/work \
   /mnt/newroot
@@ -155,5 +162,5 @@ mount -t overlay overlay \
 mkdir -p /mnt/newroot/run/pepper /mnt/newroot/proc /mnt/newroot/sys /mnt/newroot/dev
 mount --move /run/pepper /mnt/newroot/run/pepper
 
-echo "[PepperSeed] Switching root into Stage 1 Pepper AI Harness..."
+echo "[PepperSeed] Switching root into Stage 1 Pepper AI Harness (${PEPPER_STAGE1_PROFILE})..."
 exec switch_root /mnt/newroot /sbin/init

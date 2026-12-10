@@ -9,6 +9,7 @@ export interface ProvisionRequest {
   liveProvisioningEnabled: boolean;
   maxPricePerHourUsd: number;
   wireguardConfigB64?: string;
+  installEnv?: Record<string, string>;
 }
 
 export interface ProvisionedVm {

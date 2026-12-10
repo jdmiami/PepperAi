@@ -19,6 +19,7 @@ os/netboot/out/
 .env
 .env.local
 apps/control-plane/data/state.json
+apps/control-plane/data/secrets.json
 *.log
 
 # Editor & OS clutter

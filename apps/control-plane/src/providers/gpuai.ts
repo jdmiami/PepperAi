@@ -21,13 +21,18 @@ export interface GpuAiTypeOffering {
 export class GpuAiProvider implements VmProviderAdapter {
   public readonly id = 'gpuai' as const;
   private readonly baseUrl: string;
+  private readonly getSecretKey?: () => string | undefined;
 
-  constructor(baseUrl = process.env.GPUAI_API_BASE || 'https://api.gpu.ai/v1') {
+  constructor(
+    baseUrl = process.env.GPUAI_API_BASE || 'https://api.gpu.ai/v1',
+    getSecretKey?: () => string | undefined
+  ) {
     this.baseUrl = baseUrl.replace(/\/$/, '');
+    this.getSecretKey = getSecretKey;
   }
 
   private getApiKey(): string | undefined {
-    return process.env.GPUAI_API_KEY?.trim() || undefined;
+    return this.getSecretKey?.()?.trim() || process.env.GPUAI_API_KEY?.trim() || undefined;
   }
 
   getSummary(): ProviderConfigSummary {
@@ -74,6 +79,13 @@ export class GpuAiProvider implements VmProviderAdapter {
 
   async provision(req: ProvisionRequest): Promise<ProvisionedVm> {
     const apiKey = this.getApiKey();
+    const vmEnv: Record<string, string> = {
+      PEPPER_SESSION_ID: req.sessionId,
+      PEPPER_APP_ID: req.app.id,
+      PEPPER_SAVES_URI: req.saveManifest.storageUri,
+      ...(req.wireguardConfigB64 ? { PEPPER_WG_CONFIG_B64: req.wireguardConfigB64 } : {}),
+      ...(req.installEnv || {})
+    };
 
     if (apiKey && req.liveProvisioningEnabled) {
       const launchPayload = {
@@ -85,12 +97,7 @@ export class GpuAiProvider implements VmProviderAdapter {
         auto_terminate_hours: 2,
         image: req.app.vmImage || 'ghcr.io/jdmiami/pepperai-linux-gpu-gaming:latest',
         ports: [{ port: 8080, protocol: 'http', primary: true }],
-        env: {
-          PEPPER_SESSION_ID: req.sessionId,
-          PEPPER_APP_ID: req.app.id,
-          PEPPER_SAVES_URI: req.saveManifest.storageUri,
-          ...(req.wireguardConfigB64 ? { PEPPER_WG_CONFIG_B64: req.wireguardConfigB64 } : {})
-        }
+        env: vmEnv
       };
 
       const res = await fetch(`${this.baseUrl}/instances`, {

@@ -1,5 +1,12 @@
-import { useCallback, useState } from 'react';
-import type { ActiveSession, KidProfile, PepperMood } from '@pepperai/shared';
+import { useCallback, useEffect, useState } from 'react';
+import {
+  AI_PROVIDER_META,
+  type ActiveSession,
+  type AiProvidersState,
+  type CatalogItem,
+  type KidProfile,
+  type PepperMood
+} from '@pepperai/shared';
 import { pepperApi, type CatalogItemWithPolicy } from '../api/client';
 import { usePepperVoice } from '../hooks/useVoice';
 import { PepperMascot } from './PepperMascot';
@@ -7,8 +14,12 @@ import { PepperMascot } from './PepperMascot';
 interface ConsoleHomeProps {
   profile: Omit<KidProfile, 'pin'>;
   catalog: CatalogItemWithPolicy[];
+  aiProviders: AiProvidersState;
   onRefreshCatalog: () => Promise<void>;
   onStartSession: (session: ActiveSession) => void;
+  onOpenStore: () => void;
+  onOpenMiniBrowser: (url?: string) => void;
+  onOpenAiHub: () => void;
 }
 
 function TileCoverArt({ appId, color }: { appId: string; color: string }) {
@@ -48,21 +59,55 @@ function TileCoverArt({ appId, color }: { appId: string; color: string }) {
 const DEFAULT_PROMPTS = [
   'Build a volcano in Minecraft!',
   'Let’s draw a spaceship in Pixel Sketch',
+  'Install TurboWarp Scratch Studio',
   'Help me practice math with Astro Rocket',
-  'Code a game in Scratch & Python Lab',
   'Can I play Roblox Studio?'
 ];
 
-export function ConsoleHome({ profile, catalog, onRefreshCatalog, onStartSession }: ConsoleHomeProps) {
+function formatActiveBrainLabel(aiProviders: AiProvidersState): string {
+  const activeId = aiProviders.activeProvider;
+  const meta = AI_PROVIDER_META[activeId];
+  const st = aiProviders.providers[activeId];
+  if (activeId === 'chatgpt-account') {
+    return st?.accountConnected ? 'ChatGPT Subscription' : 'ChatGPT Login';
+  }
+  if (activeId === 'kid-safe-engine') {
+    return 'Built-in Kid-Safe';
+  }
+  const modelLabel = meta.models.find((m) => m.id === st?.model)?.label || st?.model || meta.shortName;
+  return modelLabel;
+}
+
+export function ConsoleHome({
+  profile,
+  catalog,
+  aiProviders,
+  onRefreshCatalog,
+  onStartSession,
+  onOpenStore,
+  onOpenMiniBrowser,
+  onOpenAiHub
+}: ConsoleHomeProps) {
   const [prompt, setPrompt] = useState('');
   const [pepperReply, setPepperReply] = useState(
-    `Hey ${profile.name}! I'm Pepper. Tell me what you want to play, create, or learn—I'll transfer only the files we need and pick the smartest Local, Linux CPU, or Cloud GPU computer for you!`
+    `Hey ${profile.name}! I'm Pepper. Ask me to play, build, learn, or even install new games and GitHub repos — I'll pick the smartest Local, Linux CPU, or Cloud GPU computer for you!`
   );
   const [mood, setMood] = useState<PepperMood>('happy');
   const [suggestions, setSuggestions] = useState<string[]>(DEFAULT_PROMPTS);
   const [filter, setFilter] = useState<'all' | 'play' | 'create' | 'learn' | 'explore'>('all');
   const [busy, setBusy] = useState(false);
-  const [llmBadge, setLlmBadge] = useState<string>('kid-safe-engine');
+  const [removingId, setRemovingId] = useState<string | null>(null);
+  const [llmBadge, setLlmBadge] = useState<string>(aiProviders.activeProvider);
+
+  useEffect(() => {
+    setLlmBadge(aiProviders.activeProvider);
+  }, [aiProviders.activeProvider]);
+
+  const chatGptConnected =
+    Boolean(aiProviders.providers['chatgpt-account']?.accountConnected) ||
+    aiProviders.activeProvider === 'chatgpt-account';
+  const activeBrainLabel = formatActiveBrainLabel(aiProviders);
+  const activeMeta = AI_PROVIDER_META[aiProviders.activeProvider];
 
   const submitPrompt = useCallback(
     async (text: string) => {
@@ -78,10 +123,11 @@ export function ConsoleHome({ profile, catalog, onRefreshCatalog, onStartSession
         setLlmBadge(res.llmSource);
         if (res.suggestedFollowUps?.length) setSuggestions(res.suggestedFollowUps);
         speak(res.reply);
+        if (res.installResult?.installed || res.approvalRequest || res.recommendedApp?.isCustomInstalled) {
+          await onRefreshCatalog();
+        }
         if (res.session) {
           onStartSession(res.session);
-        } else if (res.approvalRequest) {
-          await onRefreshCatalog();
         }
       } catch (err) {
         setPepperReply(err instanceof Error ? err.message : 'Oops! Pepper had a hiccup—try asking again!');
@@ -97,7 +143,7 @@ export function ConsoleHome({ profile, catalog, onRefreshCatalog, onStartSession
     void submitPrompt(transcript);
   });
 
-  const handleTileLaunch = async (item: CatalogItemWithPolicy) => {
+  const handleTileLaunch = async (item: CatalogItem) => {
     if (busy) return;
     setBusy(true);
     setMood('downloading');
@@ -118,6 +164,20 @@ export function ConsoleHome({ profile, catalog, onRefreshCatalog, onStartSession
     }
   };
 
+  const handleRemoveInstalled = async (item: CatalogItem) => {
+    if (removingId) return;
+    setRemovingId(item.id);
+    try {
+      await pepperApi.uninstallStoreApp(item.id);
+      setPepperReply(`Removed ${item.title} from your Console Shelf! You can reinstall it anytime from the App & Repo Store.`);
+      await onRefreshCatalog();
+    } catch (err) {
+      setPepperReply(err instanceof Error ? err.message : `Couldn't remove ${item.title}.`);
+    } finally {
+      setRemovingId(null);
+    }
+  };
+
   const visibleItems = filter === 'all' ? catalog : catalog.filter((c) => c.category === filter);
 
   return (
@@ -127,12 +187,53 @@ export function ConsoleHome({ profile, catalog, onRefreshCatalog, onStartSession
         <PepperMascot mood={listening ? 'curious' : mood} size={116} speaking={listening || busy} />
         <div className="pepper-speech">
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-            <span style={{ fontWeight: 800, fontSize: '0.82rem', color: 'var(--pepper)', letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-              Pepper AI Harness • {llmBadge}
-            </span>
-            <button className="btn btn-ghost" style={{ padding: '6px 10px', fontSize: '0.82rem' }} onClick={() => setVoiceEnabled(!voiceEnabled)}>
-              {voiceEnabled ? '🔊 Voice On' : '🔇 Voice Muted'}
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span style={{ fontWeight: 800, fontSize: '0.82rem', color: 'var(--pepper)', letterSpacing: '0.04em', textTransform: 'uppercase' }}>
+                Pepper AI Harness • {llmBadge}
+              </span>
+              <button
+                id="home-ai-brain-pill"
+                type="button"
+                className="brain-status-pill"
+                style={{ borderColor: activeMeta.accentColor }}
+                onClick={onOpenAiHub}
+                title="Switch AI brain or configure Gemini / ChatGPT / API keys"
+              >
+                <span className="brain-dot" style={{ background: activeMeta.accentColor }} />
+                Brain: {activeBrainLabel}
+              </button>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              {chatGptConnected && (
+                <button
+                  id="home-open-chatgpt-btn"
+                  type="button"
+                  className="btn btn-teal"
+                  style={{ padding: '6px 12px', fontSize: '0.8rem', background: '#10A37F', boxShadow: '0 3px 0 #0b7a5e' }}
+                  onClick={() => onOpenMiniBrowser('https://chatgpt.com')}
+                >
+                  💬 Open ChatGPT
+                </button>
+              )}
+              <button
+                id="home-minibrowser-btn"
+                type="button"
+                className="btn btn-secondary"
+                style={{ padding: '6px 12px', fontSize: '0.8rem' }}
+                onClick={() => onOpenMiniBrowser()}
+              >
+                🌐 Mini Browser &amp; Keys
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{ padding: '6px 10px', fontSize: '0.82rem' }}
+                onClick={() => setVoiceEnabled(!voiceEnabled)}
+              >
+                {voiceEnabled ? '🔊 Voice On' : '🔇 Voice Muted'}
+              </button>
+            </div>
           </div>
 
           <p className="pepper-bubble" id="pepper-reply-bubble">
@@ -152,7 +253,7 @@ export function ConsoleHome({ profile, catalog, onRefreshCatalog, onStartSession
               type="text"
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
-              placeholder={`Ask Pepper anything, ${profile.name}... (e.g. "Build a volcano in Minecraft!")`}
+              placeholder={`Ask Pepper anything, ${profile.name}... (e.g. "Build a volcano in Minecraft!" or "Install godot")`}
               disabled={busy}
             />
             <button type="button" className="btn btn-teal" onClick={startListening} disabled={busy}>
@@ -173,10 +274,20 @@ export function ConsoleHome({ profile, catalog, onRefreshCatalog, onStartSession
         </div>
       </section>
 
-      {/* Curated Kid-Friendly Console Tile Grid */}
+      {/* Curated + Installed Console Tile Grid */}
       <section aria-label="Console Shelf">
         <div className="section-header" style={{ marginBottom: 16 }}>
-          <h1 className="section-title">{profile.name}&apos;s Console Shelf</h1>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            <h1 className="section-title">{profile.name}&apos;s Console Shelf</h1>
+            <button
+              id="home-install-apps-btn"
+              className="btn btn-primary"
+              style={{ padding: '8px 15px', fontSize: '0.86rem' }}
+              onClick={onOpenStore}
+            >
+              📦 Install Apps &amp; Repos
+            </button>
+          </div>
           <div className="filter-tabs" role="tablist">
             {(['all', 'play', 'create', 'learn', 'explore'] as const).map((tab) => (
               <button
@@ -196,39 +307,59 @@ export function ConsoleHome({ profile, catalog, onRefreshCatalog, onStartSession
           {visibleItems.map((item) => {
             const needsParent = !item.policy.allowed && item.policy.requiresParentApproval;
             return (
-              <button
-                key={item.id}
-                id={`tile-${item.id}`}
-                className="game-tile"
-                onClick={() => void handleTileLaunch(item)}
-                disabled={busy}
-              >
-                <div className="tile-artwork" style={{ background: item.accentColor }}>
-                  <TileCoverArt appId={item.id} color={item.accentColor} />
-                  <span className="tile-tier-badge">{item.badgeLabel}</span>
-                  <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.74rem', fontWeight: 700, opacity: 0.92 }}>
-                    {item.requiredModules.length} RAM loading files • {item.streamProtocol}
-                  </span>
-                </div>
-                <div className="tile-body">
-                  <h2 className="tile-title">{item.title}</h2>
-                  <p className="tile-tagline">{item.tagline}</p>
-                  <div className="tile-footer">
-                    <span>
-                      {item.estimatedCostPerHourUsd === 0
-                        ? '$0.00/hr Local'
-                        : `~$${item.estimatedCostPerHourUsd.toFixed(2)}/hr Cloud`}
+              <div key={item.id} className="game-tile-wrap">
+                <button
+                  id={`tile-${item.id}`}
+                  className="game-tile"
+                  onClick={() => void handleTileLaunch(item)}
+                  disabled={busy}
+                >
+                  <div className="tile-artwork" style={{ background: item.accentColor }}>
+                    <TileCoverArt appId={item.id} color={item.accentColor} />
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, position: 'relative', zIndex: 1 }}>
+                      <span className="tile-tier-badge">{item.badgeLabel}</span>
+                      {item.isCustomInstalled && (
+                        <span className="installed-pill">Installed</span>
+                      )}
+                    </div>
+                    <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.74rem', fontWeight: 700, opacity: 0.92, position: 'relative', zIndex: 1 }}>
+                      {item.webAppUrl
+                        ? 'Instant Web App • Zero VM Cost'
+                        : `${item.requiredModules.length} RAM loading files • ${item.streamProtocol}`}
                     </span>
-                    {needsParent ? (
-                      <span className="approval-badge">Ask Parent</span>
-                    ) : !item.policy.allowed ? (
-                      <span className="approval-badge">Paused</span>
-                    ) : (
-                      <span style={{ color: 'var(--leaf)' }}>Ready to Play →</span>
-                    )}
                   </div>
-                </div>
-              </button>
+                  <div className="tile-body">
+                    <h2 className="tile-title">{item.title}</h2>
+                    <p className="tile-tagline">{item.tagline}</p>
+                    <div className="tile-footer">
+                      <span>
+                        {item.estimatedCostPerHourUsd === 0
+                          ? '$0.00/hr Local'
+                          : `~$${item.estimatedCostPerHourUsd.toFixed(2)}/hr Cloud`}
+                      </span>
+                      {needsParent ? (
+                        <span className="approval-badge">Ask Parent</span>
+                      ) : !item.policy.allowed ? (
+                        <span className="approval-badge">Paused</span>
+                      ) : (
+                        <span style={{ color: 'var(--leaf)' }}>Ready to Play →</span>
+                      )}
+                    </div>
+                  </div>
+                </button>
+
+                {item.isCustomInstalled && (
+                  <button
+                    type="button"
+                    className="tile-remove-btn"
+                    title={`Remove ${item.title}`}
+                    disabled={removingId === item.id}
+                    onClick={() => void handleRemoveInstalled(item)}
+                  >
+                    {removingId === item.id ? '…' : '×'}
+                  </button>
+                )}
+              </div>
             );
           })}
         </div>

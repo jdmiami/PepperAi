@@ -87,8 +87,20 @@ const WARMUP_BANK: Record<string, WarmupQuestion[]> = {
   ]
 };
 
+export function buildInstallEnv(recipe?: CatalogItem['installRecipe']): Record<string, string> {
+  if (!recipe || recipe.sourceType === 'web-app') return {};
+  const env: Record<string, string> = {
+    PEPPER_INSTALL_SOURCE: recipe.sourceType,
+    PEPPER_INSTALL_REF: recipe.sourceRef
+  };
+  if (recipe.installCommands.length > 0) {
+    env.PEPPER_INSTALL_CMD_B64 = Buffer.from(recipe.installCommands.join('\n'), 'utf-8').toString('base64');
+  }
+  return env;
+}
+
 export class VmBroker extends EventEmitter {
-  public readonly gpuai = new GpuAiProvider();
+  public readonly gpuai: GpuAiProvider;
   public readonly windowsGpu = new WindowsGpuProvider();
   public readonly linuxCpu = new LinuxCpuProvider();
   public readonly homelab = new HomelabProvider();
@@ -97,6 +109,10 @@ export class VmBroker extends EventEmitter {
 
   constructor(private readonly store: HouseholdStore) {
     super();
+    this.gpuai = new GpuAiProvider(
+      process.env.GPUAI_API_BASE || 'https://api.gpu.ai/v1',
+      () => this.store.secrets.getProviderKey('gpuai')
+    );
   }
 
   getWireGuardTunnel(sessionId: string): SessionWireGuardTunnel | undefined {
@@ -148,6 +164,11 @@ export class VmBroker extends EventEmitter {
       syncStrategy: app.computeTier === 'tier0-local' ? 'local-memory' : 'rclone-s3-delta'
     };
 
+    const installEnv = buildInstallEnv(app.installRecipe);
+    const vmDetail = app.installRecipe
+      ? `${app.badgeLabel} • ${app.installRecipe.sourceType}:${app.installRecipe.sourceRef}`
+      : app.badgeLabel;
+
     const hydrationSteps: HydrationStep[] = [
       {
         id: 'step-modules',
@@ -168,30 +189,36 @@ export class VmBroker extends EventEmitter {
       {
         id: 'step-vm',
         label:
-          app.computeTier === 'tier0-local'
-            ? 'Preparing zero-cost Local RAM Sandbox'
-            : app.guestOs === 'windows'
-              ? 'Waking Windows 11 GPU Gaming VM (Sunshine + WireGuard)'
-              : app.computeTier === 'tier2-linux-gpu'
-                ? 'Allocating Linux GPU Node via GPU.ai (Vulkan + Moonlight)'
-                : 'Booting Fast Linux CPU MicroVM (Selkies WebRTC)',
+          app.webAppUrl
+            ? 'Preparing zero-cost Instant Web App viewport'
+            : app.computeTier === 'tier0-local'
+              ? 'Preparing zero-cost Local RAM Sandbox'
+              : app.guestOs === 'windows'
+                ? 'Waking Windows 11 GPU Gaming VM (Sunshine + WireGuard)'
+                : app.computeTier === 'tier2-linux-gpu'
+                  ? 'Allocating Linux GPU Node via GPU.ai (Vulkan + Moonlight)'
+                  : 'Booting Fast Linux CPU MicroVM (Selkies WebRTC)',
         kind: 'vm',
         status: 'pending',
         progressPct: 0,
-        detail: app.badgeLabel
+        detail: vmDetail
       },
       {
         id: 'step-stream',
         label:
-          app.streamProtocol === 'local-ram'
-            ? 'Mounting Tier 0 Console Canvas'
-            : app.streamProtocol === 'moonlight-wireguard'
-              ? 'Handshaking Moonlight H.264 VA-API + WireGuard tunnel'
-              : 'Connecting hardware-decoded WebRTC stream',
+          app.webAppUrl
+            ? 'Opening sandboxed Web App canvas'
+            : app.streamProtocol === 'local-ram'
+              ? 'Mounting Tier 0 Console Canvas'
+              : app.streamProtocol === 'moonlight-wireguard'
+                ? 'Handshaking Moonlight H.264 VA-API + WireGuard tunnel'
+                : 'Connecting hardware-decoded WebRTC stream',
         kind: 'stream',
         status: 'pending',
         progressPct: 0,
-        detail: wgTunnel ? `wg ${wgTunnel.clientAddress} <-> ${wgTunnel.vmAddress}` : app.streamProtocol
+        detail: wgTunnel
+          ? `wg ${wgTunnel.clientAddress} <-> ${wgTunnel.vmAddress}`
+          : app.webAppUrl || app.streamProtocol
       }
     ];
 
@@ -204,7 +231,8 @@ export class VmBroker extends EventEmitter {
       saveManifest,
       liveProvisioningEnabled: this.store.liveCloudProvisioning,
       maxPricePerHourUsd: Math.max(0.5, household.monthlyBudgetCapUsd - household.monthlySpendUsd),
-      wireguardConfigB64: wgTunnel?.vmConfigBase64
+      wireguardConfigB64: wgTunnel?.vmConfigBase64,
+      installEnv: Object.keys(installEnv).length > 0 ? installEnv : undefined
     });
 
     const session: ActiveSession = {
@@ -227,6 +255,8 @@ export class VmBroker extends EventEmitter {
       saveManifest,
       hydrationSteps,
       warmupQuestions: WARMUP_BANK[app.warmupTopic] || WARMUP_BANK.gaming,
+      installRecipe: app.installRecipe,
+      webAppUrl: app.webAppUrl,
       streamEndpoint: provisioned.streamEndpoint
     };
 

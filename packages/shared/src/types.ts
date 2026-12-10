@@ -19,6 +19,113 @@ export type PepperMood =
   | 'gentle-guard'
   | 'gaming';
 
+export type AiProviderId =
+  | 'gpuai'
+  | 'chatgpt-account'
+  | 'openai'
+  | 'gemini'
+  | 'anthropic'
+  | 'custom'
+  | 'kid-safe-engine';
+
+export interface AiProviderKeyStatus {
+  configured: boolean;
+  maskedKey?: string;
+  model: string;
+  baseUrl?: string;
+  accountConnected?: boolean;
+  accountEmail?: string;
+  lastTestedAt?: string;
+  lastTestOk?: boolean;
+  lastTestMessage?: string;
+}
+
+export interface AiProvidersState {
+  activeProvider: AiProviderId;
+  providers: Record<AiProviderId, AiProviderKeyStatus>;
+}
+
+export interface AiProviderModelOption {
+  id: string;
+  label: string;
+  note?: string;
+}
+
+export interface AiProviderMeta {
+  id: AiProviderId;
+  name: string;
+  shortName: string;
+  description: string;
+  authMode: 'api-key' | 'web-subscription' | 'openai-compatible' | 'builtin';
+  requiresApiKey: boolean;
+  requiresBaseUrl?: boolean;
+  defaultModel: string;
+  defaultBaseUrl?: string;
+  keyPrefixHint?: string;
+  portalUrl?: string;
+  portalLabel?: string;
+  badgeLabel: string;
+  accentColor: string;
+  models: AiProviderModelOption[];
+}
+
+export type InstallSourceType =
+  | 'github-repo'
+  | 'steam'
+  | 'flatpak'
+  | 'apt'
+  | 'winget'
+  | 'web-app'
+  | 'prism-minecraft';
+
+export interface InstallRecipe {
+  sourceType: InstallSourceType;
+  sourceRef: string;
+  repoUrl?: string;
+  webUrl?: string;
+  packageId?: string;
+  steamAppId?: string;
+  detectedStack?: string;
+  installCommands: string[];
+  launchCommand?: string;
+  installedAt?: string;
+  installedBy?: string;
+}
+
+export interface MiniBrowserBookmark {
+  id: string;
+  title: string;
+  url: string;
+  category: 'ai-login' | 'api-keys' | 'vault' | 'games' | 'custom';
+  description: string;
+  requiresExternalAuthWindow?: boolean;
+  providerHint?: AiProviderId;
+  isCustom?: boolean;
+}
+
+export type VaultEntryKind = 'portal-login' | 'api-key' | 'note';
+
+export interface VaultCredentialEntry {
+  id: string;
+  label: string;
+  kind: VaultEntryKind;
+  portalUrl?: string;
+  username?: string;
+  providerId?: AiProviderId;
+  maskedSecret?: string;
+  hasSecret: boolean;
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VaultUnlockedSecret {
+  id: string;
+  label: string;
+  username?: string;
+  secret: string;
+}
+
 export interface ThinClientModule {
   id: string;
   name: string;
@@ -47,6 +154,9 @@ export interface BootManifest {
     harnessSquashfsUrl: string;
     harnessSizeMb: number;
     harnessSha256: string;
+    guiSquashfsUrl?: string;
+    guiSizeMb?: number;
+    guiSha256?: string;
   };
   modulesCatalogUrl: string;
 }
@@ -70,6 +180,25 @@ export interface CatalogItem {
   vmImage?: string;
   warmupTopic: string;
   keywords: string[];
+  isCustomInstalled?: boolean;
+  webAppUrl?: string;
+  installRecipe?: InstallRecipe;
+  sourceType?: InstallSourceType;
+}
+
+export interface InstallCatalogRequest {
+  storeAppId?: string;
+  sourceType?: InstallSourceType;
+  sourceRef?: string;
+  title?: string;
+  tagline?: string;
+  category?: CatalogItem['category'];
+  computeTier?: ComputeTier;
+  minAgeTier?: AgeTier;
+  launchCommand?: string;
+  accentColor?: string;
+  kidId?: string;
+  isParentInitiated?: boolean;
 }
 
 export interface KidProfile {
@@ -109,6 +238,8 @@ export interface PendingApproval {
   requestedReason: string;
   createdAt: string;
   status: 'pending' | 'approved' | 'denied';
+  kind?: 'launch' | 'install';
+  installRequest?: InstallCatalogRequest;
 }
 
 export interface ProviderConfigSummary {
@@ -170,6 +301,8 @@ export interface ActiveSession {
   saveManifest: CloudSaveManifest;
   hydrationSteps: HydrationStep[];
   warmupQuestions: WarmupQuestion[];
+  installRecipe?: InstallRecipe;
+  webAppUrl?: string;
   streamEndpoint?: {
     protocol: StreamProtocol;
     url?: string;
@@ -183,12 +316,30 @@ export interface ActiveSession {
   };
 }
 
+export type VmSession = ActiveSession;
+
 export interface SafetyEvaluation {
   allowed: boolean;
   reason?: string;
   kidFriendlyMessage?: string;
   requiresParentApproval?: boolean;
-  flaggedCategory?: 'unsafe-content' | 'age-tier' | 'parent-approval' | 'playtime-limit' | 'budget-cap' | 'bedtime';
+  flaggedCategory?:
+    | 'unsafe-content'
+    | 'unsafe-source'
+    | 'age-tier'
+    | 'parent-approval'
+    | 'playtime-limit'
+    | 'budget-cap'
+    | 'bedtime';
+}
+
+export interface InstallResult {
+  installed: boolean;
+  status: 'installed' | 'pending-approval' | 'blocked';
+  app?: CatalogItem;
+  approvalRequest?: PendingApproval;
+  safety: SafetyEvaluation;
+  message: string;
 }
 
 export interface ActivityLogEntry {
@@ -196,7 +347,16 @@ export interface ActivityLogEntry {
   timestamp: string;
   kidId: string;
   kidName: string;
-  kind: 'login' | 'pepper-chat' | 'launch' | 'safety-guard' | 'approval-request' | 'vm-lifecycle';
+  kind:
+    | 'login'
+    | 'pepper-chat'
+    | 'launch'
+    | 'safety-guard'
+    | 'approval-request'
+    | 'vm-lifecycle'
+    | 'app-install'
+    | 'ai-config'
+    | 'vault';
   summary: string;
   computeTier?: ComputeTier;
   flagged?: boolean;
@@ -214,6 +374,10 @@ export interface HouseholdState {
   pendingApprovals: PendingApproval[];
   activeSessions: ActiveSession[];
   activityLog: ActivityLogEntry[];
+  installedApps: CatalogItem[];
+  aiProviders: AiProvidersState;
+  miniBrowserBookmarks: MiniBrowserBookmark[];
+  vaultConfigured: boolean;
 }
 
 export interface PepperAskResponse {
@@ -223,6 +387,6 @@ export interface PepperAskResponse {
   recommendedApp?: CatalogItem;
   session?: ActiveSession;
   approvalRequest?: PendingApproval;
-  llmSource: 'gpuai' | 'openai' | 'gemini' | 'anthropic' | 'kid-safe-engine';
+  llmSource: AiProviderId;
   suggestedFollowUps: string[];
 }

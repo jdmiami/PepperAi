@@ -106,6 +106,8 @@ export function StreamViewport({ profile, session, onExitSession }: StreamViewpo
   );
   const [asking, setAsking] = useState(false);
   const [lastControllerEvent, setLastControllerEvent] = useState('Gamepad / Keyboard stream bridge ready');
+  const [webAppKey, setWebAppKey] = useState(0);
+  const [popoutNote, setPopoutNote] = useState<string | null>(null);
 
   const toggleGuide = useCallback(() => setGuideOpen((o) => !o), []);
 
@@ -132,15 +134,21 @@ export function StreamViewport({ profile, session, onExitSession }: StreamViewpo
     }
   };
 
+  const handlePopoutWebApp = async (url: string) => {
+    const res = await pepperApi.openHarnessMiniBrowser(url);
+    setPopoutNote(res.note);
+  };
+
   const remainingMin = Math.max(0, profile.dailyLimitMinutes - profile.usedMinutesToday);
+  const isWebApp = Boolean(session.webAppUrl);
 
   return (
     <div className="cinema-shell">
       <header className="cinema-hud">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
           <strong>{session.appTitle}</strong>
           <div className="telemetry-pills">
-            <span className="telemetry-pill">{session.streamProtocol}</span>
+            <span className="telemetry-pill">{isWebApp ? 'tier0-web-app' : session.streamProtocol}</span>
             <span className="telemetry-pill">{session.streamEndpoint?.fpsTarget ?? 60} FPS</span>
             <span className="telemetry-pill">{session.streamEndpoint?.latencyMs ?? 16}ms</span>
             <span className="telemetry-pill">{session.providerId.toUpperCase()}</span>
@@ -162,11 +170,63 @@ export function StreamViewport({ profile, session, onExitSession }: StreamViewpo
       </header>
 
       <main className="cinema-stage">
-        <div className="sandbox-frame">
+        <div className="sandbox-frame" style={isWebApp ? { width: 'min(1200px, 100%)', padding: 16 } : undefined}>
           {session.appId === 'pixel-sketch' ? (
             <PixelSketchSandbox />
           ) : session.appId === 'math-rocket' ? (
             <MathRocketSandbox />
+          ) : session.webAppUrl ? (
+            /* Tier 0 Instant Playable Web / WASM App Viewport */
+            <div style={{ display: 'grid', gap: 12 }} id="webapp-stream-viewport">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <span className="telemetry-pill" style={{ background: 'rgba(34, 197, 94, 0.2)', color: '#86efac' }}>
+                    ● Instant Web / WASM App ($0.00/hr)
+                  </span>
+                  <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.78rem', color: '#94a3b8' }}>
+                    {session.webAppUrl}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    className="btn btn-secondary"
+                    style={{ padding: '6px 12px', fontSize: '0.8rem' }}
+                    onClick={() => setWebAppKey((k) => k + 1)}
+                  >
+                    ↻ Reload
+                  </button>
+                  <button
+                    id="webapp-popout-btn"
+                    className="btn btn-teal"
+                    style={{ padding: '6px 13px', fontSize: '0.8rem' }}
+                    onClick={() => void handlePopoutWebApp(session.webAppUrl!)}
+                  >
+                    ↗ Pop Out Window
+                  </button>
+                </div>
+              </div>
+
+              {popoutNote && (
+                <div style={{ fontSize: '0.8rem', color: '#5eead4', fontFamily: 'var(--font-mono)' }}>
+                  {popoutNote}
+                </div>
+              )}
+
+              <iframe
+                key={webAppKey}
+                src={session.webAppUrl}
+                title={session.appTitle}
+                style={{
+                  width: '100%',
+                  height: 'min(560px, 70vh)',
+                  border: '1px solid rgba(255,255,255,0.12)',
+                  borderRadius: 16,
+                  background: '#ffffff'
+                }}
+                allow="autoplay; fullscreen; gamepad; microphone; clipboard-read; clipboard-write"
+                sandbox="allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-same-origin allow-scripts"
+              />
+            </div>
           ) : session.streamEndpoint?.mode === 'live' && session.streamEndpoint.url ? (
             <div style={{ textAlign: 'center' }}>
               <iframe
@@ -177,13 +237,13 @@ export function StreamViewport({ profile, session, onExitSession }: StreamViewpo
               />
             </div>
           ) : (
-            <div style={{ display: 'grid', gap: 20 }}>
+            <div style={{ display: 'grid', gap: 18 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 14 }}>
                 <div>
                   <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.78rem', color: '#38bdf8' }}>
                     LIVE CLOUD STREAM VIEWPORT • {session.streamEndpoint?.mode.toUpperCase()}
                   </span>
-                  <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.8rem', margin: '4px 0 0' }}>
+                  <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.75rem', margin: '4px 0 0' }}>
                     {session.appTitle} — Connected to {session.providerInstanceId}
                   </h2>
                 </div>
@@ -205,12 +265,12 @@ export function StreamViewport({ profile, session, onExitSession }: StreamViewpo
                 style={{
                   background: '#0d1320',
                   borderRadius: 18,
-                  padding: 24,
+                  padding: 20,
                   border: '1px solid rgba(255,255,255,0.08)',
                   display: 'grid',
-                  gap: 12,
+                  gap: 10,
                   fontFamily: 'var(--font-mono)',
-                  fontSize: '0.84rem',
+                  fontSize: '0.82rem',
                   color: '#cbd5e1'
                 }}
               >
@@ -233,6 +293,56 @@ export function StreamViewport({ profile, session, onExitSession }: StreamViewpo
                   <strong style={{ color: '#fde047' }}>[INPUT BRIDGE]</strong> {lastControllerEvent}
                 </div>
               </div>
+
+              {/* Live VM Install Recipe Card for GitHub / Steam / Flatpak / APT / Winget apps */}
+              {session.installRecipe && (
+                <div className="vm-recipe-card" id="stream-install-recipe-card">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 10 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span className="telemetry-pill" style={{ background: 'rgba(233,74,34,0.25)', color: '#fdba74', fontWeight: 700 }}>
+                        📦 VM INSTALL RECIPE • {session.installRecipe.sourceType.toUpperCase()}
+                      </span>
+                      {session.installRecipe.detectedStack && (
+                        <span className="telemetry-pill" style={{ background: 'rgba(16,185,129,0.2)', color: '#6ee7b7' }}>
+                          Stack: {session.installRecipe.detectedStack}
+                        </span>
+                      )}
+                    </div>
+                    <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.76rem', color: '#94a3b8' }}>
+                      Persisted in /workspace/apps
+                    </span>
+                  </div>
+
+                  <div style={{ fontSize: '0.84rem', color: '#e2e8f0', marginBottom: 10 }}>
+                    <strong>Source:</strong>{' '}
+                    {session.installRecipe.repoUrl ? (
+                      <a
+                        href={session.installRecipe.repoUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        style={{ color: '#38bdf8', fontFamily: 'var(--font-mono)' }}
+                      >
+                        {session.installRecipe.repoUrl}
+                      </a>
+                    ) : (
+                      <code style={{ color: '#38bdf8' }}>{session.installRecipe.sourceRef}</code>
+                    )}
+                  </div>
+
+                  <div className="code-recipe-box" style={{ marginTop: 0 }}>
+                    {session.installRecipe.installCommands.map((cmd, idx) => (
+                      <div key={idx} className="code-line">
+                        <span style={{ color: '#f97316' }}>$</span> {cmd}
+                      </div>
+                    ))}
+                    {session.installRecipe.launchCommand && (
+                      <div className="code-line" style={{ color: '#86efac', marginTop: 4 }}>
+                        <span style={{ color: '#22c55e' }}>▶</span> {session.installRecipe.launchCommand}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
 
               <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
                 {(['A / Jump', 'B / Action', 'X / Build', 'Y / Inventory'] as const).map((btn) => (

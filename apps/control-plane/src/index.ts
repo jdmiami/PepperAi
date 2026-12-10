@@ -4,7 +4,8 @@ import { createControlPlaneApp } from './server.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.env.PORT || 4321);
-const persistPath = path.resolve(__dirname, '../data/state.json');
+const dataDir = process.env.PEPPER_DATA_DIR || path.resolve(__dirname, '../data');
+const persistPath = path.join(dataDir, 'state.json');
 const staticUiDir = path.resolve(__dirname, '../../console-ui/dist');
 const osAssetsDir = process.env.PEPPER_OS_ASSETS_DIR || path.resolve(__dirname, '../../../os/netboot/out');
 

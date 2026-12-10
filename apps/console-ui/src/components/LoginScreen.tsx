@@ -20,9 +20,15 @@ interface LoginScreenProps {
   handshake: DeviceHandshakeResponse;
   onLoggedIn: (profile: Omit<KidProfile, 'pin'>, catalog: CatalogItemWithPolicy[]) => void;
   onOpenParentDashboard: () => void;
+  onOpenMiniBrowser: (url?: string) => void;
 }
 
-export function LoginScreen({ handshake, onLoggedIn, onOpenParentDashboard }: LoginScreenProps) {
+export function LoginScreen({
+  handshake,
+  onLoggedIn,
+  onOpenParentDashboard,
+  onOpenMiniBrowser
+}: LoginScreenProps) {
   const [selected, setSelected] = useState<Omit<KidProfile, 'pin'> | null>(null);
   const [pin, setPin] = useState<PinSymbol[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -84,33 +90,46 @@ export function LoginScreen({ handshake, onLoggedIn, onOpenParentDashboard }: Lo
       </div>
 
       {!selected ? (
-        <div className="avatar-grid">
-          {handshake.profiles.map((profile) => (
+        <>
+          <div className="avatar-grid">
+            {handshake.profiles.map((profile) => (
+              <button
+                key={profile.id}
+                id={`login-avatar-${profile.id}`}
+                className="avatar-card"
+                onClick={() => {
+                  setSelected(profile);
+                  setPin([]);
+                  setError(null);
+                }}
+              >
+                <div className="avatar-orb" style={{ background: profile.avatarColor }}>
+                  <span>{profile.avatarEmoji}</span>
+                </div>
+                <div className="avatar-name">{profile.name}</div>
+                <div className="avatar-meta">
+                  {profile.ageTier === 'parent'
+                    ? 'Parent Companion & Budget Controls'
+                    : `Age ${profile.age} • ${profile.ageTier.toUpperCase()} • ${Math.max(
+                        0,
+                        profile.dailyLimitMinutes - profile.usedMinutesToday
+                      )}m left today`}
+                </div>
+              </button>
+            ))}
+          </div>
+
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', justifyContent: 'center', marginTop: 4 }}>
             <button
-              key={profile.id}
-              id={`login-avatar-${profile.id}`}
-              className="avatar-card"
-              onClick={() => {
-                setSelected(profile);
-                setPin([]);
-                setError(null);
-              }}
+              id="login-minibrowser-btn"
+              className="btn btn-secondary"
+              style={{ padding: '9px 16px', fontSize: '0.86rem' }}
+              onClick={() => onOpenMiniBrowser('https://chatgpt.com')}
             >
-              <div className="avatar-orb" style={{ background: profile.avatarColor }}>
-                <span>{profile.avatarEmoji}</span>
-              </div>
-              <div className="avatar-name">{profile.name}</div>
-              <div className="avatar-meta">
-                {profile.ageTier === 'parent'
-                  ? 'Parent Companion & Budget Controls'
-                  : `Age ${profile.age} • ${profile.ageTier.toUpperCase()} • ${Math.max(
-                      0,
-                      profile.dailyLimitMinutes - profile.usedMinutesToday
-                    )}m left today`}
-              </div>
+              🌐 Mini Browser &amp; Keys (Parent Gate)
             </button>
-          ))}
-        </div>
+          </div>
+        </>
       ) : (
         <div className="pin-panel">
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
