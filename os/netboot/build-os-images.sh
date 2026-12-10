@@ -465,6 +465,46 @@ dd if="$FAT_IMG" of="$DISK_IMG" bs=1M seek=1 conv=notrunc status=none
 gzip -9 -c "$DISK_IMG" > "${OUT_DIR}/pepper-seed-80tj-x86_64.img.gz"
 
 # ----------------------------------------------------------------------------
+# 6b. Build Full Self-Contained USB Image (Stage 0 + Complete 292MB GUI SquashFS)
+# ----------------------------------------------------------------------------
+if [ "$PEPPER_BUILD_GUI" = "1" ] && [ -s "${OUT_DIR}/stage1-gui.squashfs" ]; then
+  echo "[6b/7] Building FULL self-contained USB image (pepper-full-80tj-x86_64.img.gz)..."
+  STAGE1_GUI_KB="$(du -sk "${OUT_DIR}/stage1-gui.squashfs" | awk '{print $1}')"
+  FULL_PART_MB=$(( (KERNEL_KB + INITRD_KB + STAGE1_GUI_KB) / 1024 + 48 ))
+  [ "$FULL_PART_MB" -lt 360 ] && FULL_PART_MB=360
+  FULL_DISK_MB=$(( FULL_PART_MB + 4 ))
+
+  FULL_FAT_IMG="${WORK_DIR}/esp-full.fat"
+  FULL_DISK_IMG="${OUT_DIR}/pepper-full-80tj-x86_64.img"
+
+  sha256sum "${OUT_DIR}/stage1-gui.squashfs" | awk '{print $1}' > "${WORK_DIR}/stage1-gui.sha256"
+
+  truncate -s "${FULL_PART_MB}M" "$FULL_FAT_IMG"
+  mkfs.fat -F 32 -n PEPPERFULL "$FULL_FAT_IMG" >/dev/null
+
+  mmd -i "$FULL_FAT_IMG" ::/EFI ::/EFI/BOOT ::/boot ::/boot/grub ::/boot/pepper
+  mcopy -i "$FULL_FAT_IMG" "${WORK_DIR}/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
+  mcopy -i "$FULL_FAT_IMG" "$GRUB_MENU" ::/boot/grub/pepper-menu.cfg
+  mcopy -i "$FULL_FAT_IMG" "${OUT_DIR}/vmlinuz-pepper" ::/boot/vmlinuz-lts
+  mcopy -i "$FULL_FAT_IMG" "${OUT_DIR}/initramfs-stage1.img" ::/boot/initramfs-pepper-seed.img
+  mcopy -i "$FULL_FAT_IMG" "${OUT_DIR}/stage1-gui.squashfs" ::/boot/pepper/stage1-gui.squashfs
+  mcopy -i "$FULL_FAT_IMG" "${WORK_DIR}/stage1-gui.sha256" ::/boot/pepper/stage1-gui.sha256
+  mcopy -i "$FULL_FAT_IMG" "${WORK_DIR}/pepper-config.env" ::/pepper-config.env
+  mcopy -i "$FULL_FAT_IMG" "${WORK_DIR}/pepper-wifi.conf.example" ::/pepper-wifi.conf.example
+  mcopy -i "$FULL_FAT_IMG" "${WORK_DIR}/README_LENOVO_80TJ.txt" ::/README_LENOVO_80TJ.txt
+
+  truncate -s "${FULL_DISK_MB}M" "$FULL_DISK_IMG"
+  parted -s "$FULL_DISK_IMG" \
+    mklabel gpt \
+    mkpart PEPPERFULL fat32 1MiB "$((FULL_PART_MB + 1))MiB" \
+    set 1 esp on
+  dd if="$FULL_FAT_IMG" of="$FULL_DISK_IMG" bs=1M seek=1 conv=notrunc status=none
+
+  gzip -6 -c "$FULL_DISK_IMG" > "${OUT_DIR}/pepper-full-80tj-x86_64.img.gz"
+  echo "      Built pepper-full-80tj-x86_64.img.gz ($(du -h "${OUT_DIR}/pepper-full-80tj-x86_64.img.gz" | awk '{print $1}'))"
+fi
+
+# ----------------------------------------------------------------------------
 # 7. Generate SHA256SUMS.txt
 # ----------------------------------------------------------------------------
 echo "[7/7] Computing SHA256SUMS.txt..."
@@ -474,6 +514,9 @@ SUM_FILES=(
 )
 if [ "$PEPPER_BUILD_GUI" = "1" ] && [ -f "${OUT_DIR}/stage1-gui.squashfs" ]; then
   SUM_FILES+=(stage1-gui.squashfs)
+fi
+if [ -f "${OUT_DIR}/pepper-full-80tj-x86_64.img.gz" ]; then
+  SUM_FILES+=(pepper-full-80tj-x86_64.img.gz)
 fi
 SUM_FILES+=(
   vmlinuz-pepper

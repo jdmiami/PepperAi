@@ -1486,3 +1486,41 @@ test('sanitizes all moonlight-wireguard catalog app titles to satisfy pepper-har
     }
   });
 });
+
+test('supports PEPPER_OS_CDN_URL fallback redirect for pepper-full USB image and stage1-gui.squashfs', async () => {
+  const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pepper-empty-assets-'));
+  const cdnBase = 'https://cdn.example.invalid/pepperai/v0.3.1';
+
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pepper-cp-cdn-test-'));
+  const { app } = createControlPlaneApp({
+    persistPath: path.join(dataDir, 'state.json'),
+    secretsPath: path.join(dataDir, 'secrets.json'),
+    publicUrl: 'http://127.0.0.1:0',
+    osAssetsDir: emptyDir,
+    osCdnUrl: cdnBase
+  });
+  const server = app.listen(0);
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const manifestRes = await fetch(`${baseUrl}/api/v1/os/manifest?deviceId=lenovo-80tj`);
+    assert.equal(manifestRes.status, 200);
+    const manifest = (await manifestRes.json()) as {
+      stage1: { guiSquashfsUrl?: string; harnessSquashfsUrl: string };
+    };
+    assert.equal(manifest.stage1.guiSquashfsUrl, `${cdnBase}/stage1-gui.squashfs`);
+    assert.equal(manifest.stage1.harnessSquashfsUrl, `${cdnBase}/stage1-harness.squashfs`);
+
+    const fullRedirect = await fetch(`${baseUrl}/api/v1/os/pepper-full-80tj-x86_64.img.gz`, {
+      redirect: 'manual'
+    });
+    assert.equal(fullRedirect.status, 302);
+    assert.equal(fullRedirect.headers.get('location'), `${cdnBase}/pepper-full-80tj-x86_64.img.gz`);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(emptyDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

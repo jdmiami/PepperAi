@@ -85,6 +85,19 @@ if [ "${1:-}" = "--stage1" ]; then
   }
 
   if [ "$PROFILE" = "gui" ]; then
+    LOCAL_GUI="${RUN_DIR}/local-stage1-gui.squashfs"
+    LOCAL_GUI_SHA_FILE="${RUN_DIR}/local-stage1-gui.sha256"
+    if [ -s "$LOCAL_GUI" ] && [ "${PEPPER_FORCE_NET_STAGE1:-0}" != "1" ]; then
+      LOCAL_EXPECTED="$(awk '{print $1}' "$LOCAL_GUI_SHA_FILE" 2>/dev/null || true)"
+      if verify_sha256 "$LOCAL_GUI" "$LOCAL_EXPECTED" "usb-stage1-gui.squashfs"; then
+        mv "$LOCAL_GUI" "$DEST_SQFS"
+        rm -f "$LOCAL_GUI_SHA_FILE"
+        echo "gui" > "$RESOLVED_FILE"
+        echo "[PepperHydrate] Loaded full 292MB Stage 1 GUI Kiosk directly from USB RAM cache!"
+        exit 0
+      fi
+    fi
+
     GUI_URL="$(jq_manifest '.guiSquashfsUrl // .stage1.guiSquashfsUrl // .stage1Gui.url // .gui.url // .assets["stage1-gui.squashfs"].url // empty')"
     GUI_SHA="$(jq_manifest '.guiSha256 // .stage1.guiSha256 // .stage1Gui.sha256 // .gui.sha256 // .assets["stage1-gui.squashfs"].sha256 // empty')"
 

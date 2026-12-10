@@ -53,7 +53,9 @@ jobs:
         run: |
           test -s os/netboot/out/stage1-harness.squashfs
           test -s os/netboot/out/stage1-gui.squashfs
+          test -s os/netboot/out/pepper-full-80tj-x86_64.img.gz
           test -s os/netboot/out/initramfs-stage1.img
+          mdir -i "os/netboot/out/pepper-full-80tj-x86_64.img@@1048576" ::/boot/pepper | grep -qi 'stage1-gui'
           unsquashfs -ll os/netboot/out/stage1-gui.squashfs > /tmp/stage1-gui-files.txt
           grep -q 'usr/bin/moonlight' /tmp/stage1-gui-files.txt
           grep -q 'usr/bin/moonlight-qt' /tmp/stage1-gui-files.txt
@@ -85,6 +87,7 @@ jobs:
         with:
           name: pepperai-os-images-x86_64
           path: |
+            os/netboot/out/pepper-full-80tj-x86_64.img.gz
             os/netboot/out/pepper-seed-80tj-x86_64.img.gz
             os/netboot/out/stage1-harness.squashfs
             os/netboot/out/stage1-gui.squashfs
@@ -102,6 +105,7 @@ jobs:
         run: |
           TAG="${GITHUB_REF#refs/tags/}"
           gh release upload "$TAG" \
+            os/netboot/out/pepper-full-80tj-x86_64.img.gz \
             os/netboot/out/pepper-seed-80tj-x86_64.img.gz \
             os/netboot/out/stage1-harness.squashfs \
             os/netboot/out/stage1-gui.squashfs \
@@ -113,6 +117,7 @@ jobs:
             os/netboot/out/SHA256SUMS.txt \
             --clobber || \
           gh release create "$TAG" \
+            os/netboot/out/pepper-full-80tj-x86_64.img.gz \
             os/netboot/out/pepper-seed-80tj-x86_64.img.gz \
             os/netboot/out/stage1-harness.squashfs \
             os/netboot/out/stage1-gui.squashfs \

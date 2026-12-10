@@ -69,7 +69,7 @@ if [ "$MEM_KB" -le 4500000 ] && [ -e /sys/block/zram0/disksize ]; then
   echo "[PepperSeed] Enabled 2GB zstd zram for 4GB RAM profile (internal HDD stays untouched)"
 fi
 
-# 3. Read optional user-editable config from PEPPERSEED FAT32 USB partition
+# 3. Read optional user-editable config (and optional baked Stage 1 GUI image) from FAT32 USB partition
 for dev in /dev/sd*1 /dev/vd*1 /dev/nvme*p1 /dev/mmcblk*p1 /dev/sda /dev/vda; do
   [ -b "$dev" ] || continue
   if mount -t vfat -o ro "$dev" /mnt/seed 2>/dev/null; then
@@ -82,6 +82,23 @@ for dev in /dev/sd*1 /dev/vd*1 /dev/nvme*p1 /dev/mmcblk*p1 /dev/sda /dev/vda; do
     if [ -f /mnt/seed/pepper-wifi.conf ]; then
       cp /mnt/seed/pepper-wifi.conf /run/pepper/pepper-wifi.conf
       echo "[PepperSeed] Found pre-configured Wi-Fi credentials on $dev"
+    fi
+    if [ -f /mnt/seed/boot/pepper/stage1-gui.squashfs ] && [ "$PEPPER_SELFTEST" != "1" ] && [ "$PEPPER_STAGE1_PROFILE" = "gui" ]; then
+      echo "[PepperSeed] Copying full Graphical Stage 1 OS from $dev into RAM..."
+      if cp /mnt/seed/boot/pepper/stage1-gui.squashfs /run/pepper/local-stage1-gui.squashfs; then
+        [ -f /mnt/seed/boot/pepper/stage1-gui.sha256 ] && \
+          cp /mnt/seed/boot/pepper/stage1-gui.sha256 /run/pepper/local-stage1-gui.sha256
+        EXPECTED_GUI_SHA="$(awk '{print $1}' /run/pepper/local-stage1-gui.sha256 2>/dev/null || true)"
+        ACTUAL_GUI_SHA="$(sha256sum /run/pepper/local-stage1-gui.squashfs | awk '{print $1}')"
+        if [ -n "$EXPECTED_GUI_SHA" ] && [ "$ACTUAL_GUI_SHA" != "$EXPECTED_GUI_SHA" ]; then
+          echo "[PepperSeed] WARNING: USB stage1-gui.squashfs checksum mismatch; falling back to network stream."
+          rm -f /run/pepper/local-stage1-gui.squashfs /run/pepper/local-stage1-gui.sha256
+        else
+          echo "[PepperSeed] Full Stage 1 GUI OS staged in RAM (sha256: ${ACTUAL_GUI_SHA})"
+        fi
+      else
+        rm -f /run/pepper/local-stage1-gui.squashfs /run/pepper/local-stage1-gui.sha256
+      fi
     fi
     umount /mnt/seed 2>/dev/null || true
     break

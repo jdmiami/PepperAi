@@ -45,6 +45,7 @@ const BOOT_ASSET_FILES = [
   'vmlinuz-pepper',
   'initramfs-stage1.img',
   'pepper-seed-80tj-x86_64.img.gz',
+  'pepper-full-80tj-x86_64.img.gz',
   'pepper-ipxe.iso',
   'pepper-ipxe.efi',
   'SHA256SUMS.txt'
@@ -56,6 +57,7 @@ export function createControlPlaneApp(options?: {
   publicUrl?: string;
   staticUiDir?: string;
   osAssetsDir?: string;
+  osCdnUrl?: string;
 }): ControlPlaneApp {
   const app = express();
   app.use(cors());
@@ -79,6 +81,8 @@ export function createControlPlaneApp(options?: {
   const pepper = new PepperAiEngine(store, broker, installer);
   const publicUrl = (options?.publicUrl || process.env.PEPPER_PUBLIC_URL || 'http://localhost:4321').replace(/\/$/, '');
   const osAssetsDir = options?.osAssetsDir || process.env.PEPPER_OS_ASSETS_DIR;
+  const rawCdn = (options?.osCdnUrl ?? process.env.PEPPER_OS_CDN_URL ?? '').trim().replace(/\/$/, '');
+  const osCdnUrl = rawCdn && /^https?:\/\//i.test(rawCdn) ? rawCdn : '';
 
   function resolveOsAsset(filename: string): string | null {
     if (!osAssetsDir) return null;
@@ -123,35 +127,50 @@ export function createControlPlaneApp(options?: {
       ? fileSha256AndMb(stage1File)
       : {
           sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
-          sizeMb: 74.2
+          sizeMb: 5.5
         };
 
     const guiFile = resolveOsAsset('stage1-gui.squashfs');
     const guiMeta = guiFile ? fileSha256AndMb(guiFile) : null;
 
     return {
-      version: '0.3.0',
+      version: '0.3.1',
       channel: 'stable',
       generatedAt: new Date().toISOString(),
       controlPlaneUrl: requestBase,
       stage0: {
         ipxeVersion: '1.21.1-pepper',
-        pepperSeedVersion: '0.3.0-alpine-80tj-wifi',
+        pepperSeedVersion: '0.3.1-alpine-80tj-wifi',
         ipxeScriptUrl: `${requestBase}${routePrefix}/pepper.ipxe`
       },
       stage1: {
-        kernelUrl: `${requestBase}${routePrefix}/vmlinuz-pepper`,
-        initramfsUrl: `${requestBase}${routePrefix}/initramfs-stage1.img`,
-        harnessSquashfsUrl: `${requestBase}${routePrefix}/stage1-harness.squashfs`,
+        kernelUrl:
+          resolveOsAsset('vmlinuz-pepper') || !osCdnUrl
+            ? `${requestBase}${routePrefix}/vmlinuz-pepper`
+            : `${osCdnUrl}/vmlinuz-pepper`,
+        initramfsUrl:
+          resolveOsAsset('initramfs-stage1.img') || !osCdnUrl
+            ? `${requestBase}${routePrefix}/initramfs-stage1.img`
+            : `${osCdnUrl}/initramfs-stage1.img`,
+        harnessSquashfsUrl:
+          stage1File || !osCdnUrl
+            ? `${requestBase}${routePrefix}/stage1-harness.squashfs`
+            : `${osCdnUrl}/stage1-harness.squashfs`,
         harnessSizeMb: stage1Meta.sizeMb,
-        harnessSha256: stage1Meta.sha256,
+        harnessSha256: stage1File ? stage1Meta.sha256 : '',
         ...(guiMeta
           ? {
               guiSquashfsUrl: `${requestBase}${routePrefix}/stage1-gui.squashfs`,
               guiSizeMb: guiMeta.sizeMb,
               guiSha256: guiMeta.sha256
             }
-          : {})
+          : osCdnUrl
+            ? {
+                guiSquashfsUrl: `${osCdnUrl}/stage1-gui.squashfs`,
+                guiSizeMb: 292.4,
+                guiSha256: ''
+              }
+            : {})
       },
       modulesCatalogUrl: `${requestBase}/api/v1/modules/manifest`
     };
@@ -233,13 +252,17 @@ export function createControlPlaneApp(options?: {
   app.get('/api/v1/boot/pepper.ipxe', (req, res) => handleIpxeScript(req, res, '/api/v1/boot'));
   app.get('/api/v1/os/pepper.ipxe', (req, res) => handleIpxeScript(req, res, '/api/v1/os'));
 
-  // Stream real built Stage 0/1 OS binaries (including stage1-gui.squashfs) on both /boot and /os prefixes
+  // Stream real built Stage 0/1 OS binaries (or redirect to Cloudflare R2 / GitHub Releases CDN)
   for (const assetName of BOOT_ASSET_FILES) {
     const serveAsset = (_req: Request, res: Response) => {
       const filePath = resolveOsAsset(assetName);
       if (!filePath) {
+        if (osCdnUrl) {
+          res.redirect(302, `${osCdnUrl}/${assetName}`);
+          return;
+        }
         res.status(404).json({
-          error: `Boot asset ${assetName} not built yet. Run os/netboot/build-os-images.sh or download from GitHub Releases.`
+          error: `Boot asset ${assetName} not built locally. Set PEPPER_OS_CDN_URL or download from GitHub Releases.`
         });
         return;
       }
