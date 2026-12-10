@@ -68,6 +68,7 @@ jobs:
           grep -q 'wireguard\.ko' /tmp/initramfs-files.txt
           grep -q 'tun\.ko' /tmp/initramfs-files.txt
           grep -q 'ext4\.ko' /tmp/initramfs-files.txt
+          grep -q 'crc32c_generic\.ko' /tmp/initramfs-files.txt
           grep -q 'sgdisk' /tmp/initramfs-files.txt
           grep -q 'partx' /tmp/initramfs-files.txt
           grep -q 'mkfs\.ext4' /tmp/initramfs-files.txt
