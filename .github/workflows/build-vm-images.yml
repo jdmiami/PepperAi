@@ -15,6 +15,7 @@ jobs:
     name: Build & Push ${{ matrix.image }}
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         include:
           - image: pepperai-linux-cpu-webrtc
