@@ -1,7 +1,7 @@
 # PepperAi Tier 2A — Linux GPU Gaming & 3D Creative VM Image (GPU.ai / Homelab)
 # Streams 60-120fps Vulkan/OpenGL games (Minecraft Shaders, Steam/Proton, Blender)
 # over Sunshine + WireGuard (with Selkies WebRTC fallback on primary port 8080).
-FROM nvidia/cuda:12.4.1-runtime-ubuntu24.04
+FROM nvidia/cuda:12.6.3-runtime-ubuntu24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV DISPLAY=:0
