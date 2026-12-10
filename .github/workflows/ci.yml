@@ -47,6 +47,7 @@ jobs:
             os/netboot/pepper-seed/init \
             os/netboot/pepper-seed/wifi-setup.sh \
             os/netboot/pepper-seed/pepper-hydrate.sh \
+            os/netboot/pepper-seed/usb-install.sh \
             os/netboot/pepper-seed/udhcpc.script \
             os/netboot/pepper-seed/build-seed.sh \
             os/netboot/stage1-harness/stage1-init.sh \

@@ -8,7 +8,7 @@ services:
       - key: PORT
         value: 4321
       - key: PEPPER_OS_CDN_URL
-        value: https://github.com/jdmiami/PepperAi/releases/download/v0.3.1
+        value: https://github.com/jdmiami/PepperAi/releases/download/v0.3.2
       - key: PEPPER_LLM_PROVIDER
         value: kid-safe-engine
       - key: GPUAI_API_KEY
