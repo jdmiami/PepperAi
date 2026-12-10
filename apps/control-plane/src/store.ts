@@ -86,14 +86,14 @@ function createDefaultHousehold(): HouseholdState {
         deviceToken: 'pepper_dev_living_room_01'
       },
       {
-        id: 'dev-bedroom-laptop',
-        name: 'Spare ThinkPad Thin Client',
-        bootMode: 'ipxe-ethernet',
-        hardwareSummary: 'x86_64 • 8GB RAM • Gigabit Ethernet • USB Gamepad',
+        id: 'dev-lenovo-80tj',
+        name: 'Lenovo IdeaPad 110 (80TJ)',
+        bootMode: 'pepper-seed-wifi',
+        hardwareSummary: 'AMD A6-7310 • 4GB DDR3L (zram) • Radeon R4 UVD 4.2 H.264 VA-API • QCA9377/RTL8821AE Wi-Fi',
         online: true,
         lastSeenAt: now,
         pairedAt: now,
-        deviceToken: 'pepper_dev_thinkpad_02'
+        deviceToken: 'pepper_dev_lenovo_80tj_02'
       }
     ],
     pendingApprovals: [

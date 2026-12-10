@@ -41,6 +41,7 @@ Deep dives:
 - [Hybrid Netboot & On-Demand RAM Hydration](docs/BOOT_FLOW.md)
 - [Multi-Cloud + Homelab VM Broker](docs/VM_BROKER.md)
 - [Kid-Safe AI & Parental Controls](docs/SAFETY_AND_PARENTAL.md)
+- [Reference Hardware Guide: Lenovo IdeaPad 110-15ACL (80TJ)](docs/hardware/LENOVO_IDEAPAD_110_80TJ.md)
 - [Engineering Roadmap](docs/ROADMAP.md)
 - [Architecture Decision Records (ADRs)](docs/adr/)
 

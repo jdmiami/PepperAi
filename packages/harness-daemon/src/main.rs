@@ -154,7 +154,8 @@ fn handle_client(
             let host = extract_json_field(body, "host").unwrap_or_else(|| "127.0.0.1".to_string());
             let app =
                 extract_json_field(body, "appTitle").unwrap_or_else(|| "Pepper App".to_string());
-            let decision = plan_stream_launch(&protocol, &host, &app);
+            let probe = probe_host(&cfg.control_plane_url);
+            let decision = plan_stream_launch(&protocol, &host, &app, probe.memory_total_mb);
             let json = format!(
                 r#"{{"protocol":"{}","launchedNative":{},"commandPreview":"{}","note":"{}"}}"#,
                 json_escape(&decision.protocol),
