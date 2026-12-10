@@ -1,0 +1,7 @@
+packages:
+  - "packages/shared"
+  - "apps/control-plane"
+  - "apps/console-ui"
+
+allowBuilds:
+  esbuild: true

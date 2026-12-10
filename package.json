@@ -1,0 +1,19 @@
+{
+  "name": "pepperai",
+  "version": "0.1.0",
+  "private": true,
+  "description": "PepperAi — Kid-friendly, AI-driven network-booted console thin-client OS for streaming rented CPU & GPU cloud VMs",
+  "license": "MIT",
+  "scripts": {
+    "build": "pnpm --filter @pepperai/shared build && pnpm --filter @pepperai/control-plane build && pnpm --filter @pepperai/console-ui build",
+    "dev:api": "pnpm --filter @pepperai/control-plane dev",
+    "dev:ui": "pnpm --filter @pepperai/console-ui dev",
+    "dev": "./scripts/dev.sh",
+    "test": "pnpm --filter @pepperai/shared test && pnpm --filter @pepperai/control-plane test",
+    "test:rust": "cargo test --manifest-path packages/harness-daemon/Cargo.toml",
+    "typecheck": "pnpm -r typecheck"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
