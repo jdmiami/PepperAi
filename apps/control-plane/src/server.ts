@@ -1,29 +1,53 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import express, { type Express } from 'express';
+import express, { type Express, type Request, type Response } from 'express';
 import cors from 'cors';
 import {
-  PEPPER_CATALOG,
+  AI_PROVIDER_LIST,
+  AI_PROVIDER_META,
+  CURATED_STORE_APPS,
   THIN_CLIENT_MODULES,
+  detectProviderFromApiKey,
   evaluateLaunchPolicy,
   findCatalogItem,
+  maskApiKey,
+  type AiProviderId,
   type BootManifest,
-  type PinSymbol
+  type PinSymbol,
+  type VaultEntryKind
 } from '@pepperai/shared';
-import { HouseholdStore } from './store.js';
+import { HouseholdStore, isAiProviderId } from './store.js';
+import { SecretsStore } from './secrets.js';
 import { VmBroker } from './providers/broker.js';
 import { PepperAiEngine } from './ai/pepper-engine.js';
+import { AppInstallerService, type InstallAppRequest } from './installer/installer.js';
 
 export interface ControlPlaneApp {
   app: Express;
   store: HouseholdStore;
+  secrets: SecretsStore;
   broker: VmBroker;
+  installer: AppInstallerService;
   pepper: PepperAiEngine;
 }
 
+const VALID_VAULT_KINDS: VaultEntryKind[] = ['portal-login', 'api-key', 'note'];
+
+const BOOT_ASSET_FILES = [
+  'stage1-harness.squashfs',
+  'stage1-gui.squashfs',
+  'vmlinuz-pepper',
+  'initramfs-stage1.img',
+  'pepper-seed-80tj-x86_64.img.gz',
+  'pepper-ipxe.iso',
+  'pepper-ipxe.efi',
+  'SHA256SUMS.txt'
+] as const;
+
 export function createControlPlaneApp(options?: {
   persistPath?: string;
+  secretsPath?: string;
   publicUrl?: string;
   staticUiDir?: string;
   osAssetsDir?: string;
@@ -40,9 +64,14 @@ export function createControlPlaneApp(options?: {
     next();
   });
 
-  const store = new HouseholdStore(options?.persistPath);
+  const derivedSecretsPath =
+    options?.secretsPath ??
+    (options?.persistPath ? path.join(path.dirname(options.persistPath), 'secrets.json') : undefined);
+  const secrets = new SecretsStore(derivedSecretsPath);
+  const store = new HouseholdStore(options?.persistPath, secrets);
   const broker = new VmBroker(store);
-  const pepper = new PepperAiEngine(store, broker);
+  const installer = new AppInstallerService(store);
+  const pepper = new PepperAiEngine(store, broker, installer);
   const publicUrl = (options?.publicUrl || process.env.PEPPER_PUBLIC_URL || 'http://localhost:4321').replace(/\/$/, '');
   const osAssetsDir = options?.osAssetsDir || process.env.PEPPER_OS_ASSETS_DIR;
 
@@ -68,19 +97,18 @@ export function createControlPlaneApp(options?: {
     return { payload, sha256 };
   }
 
-  // =========================================================================
-  // 1. Health, Online Probe & Stage 0/1 Netboot Manifests + Binary Assets
-  // =========================================================================
-  app.get('/api/v1/health', (_req, res) => {
-    res.json({
-      status: 'online',
-      service: 'pepperai-control-plane',
-      version: '0.1.0',
-      timestamp: new Date().toISOString()
-    });
-  });
+  function requireVaultAuth(req: Request, res: Response): string | null {
+    const token = req.get('X-Pepper-Vault-Token') || req.get('x-pepper-vault-token');
+    if (!token || !secrets.verifyVaultToken(token)) {
+      res.status(401).json({
+        error: 'Parent vault is locked or session expired. Unlock with your parent username and password.'
+      });
+      return null;
+    }
+    return token;
+  }
 
-  app.get('/api/v1/boot/manifest', (req, res) => {
+  function buildBootManifest(req: Request, routePrefix: '/api/v1/boot' | '/api/v1/os'): BootManifest {
     const deviceId = typeof req.query.deviceId === 'string' ? req.query.deviceId : 'dev-living-room';
     store.touchDevice(deviceId);
 
@@ -93,62 +121,123 @@ export function createControlPlaneApp(options?: {
           sizeMb: 74.2
         };
 
-    const manifest: BootManifest = {
-      version: '0.1.0',
+    const guiFile = resolveOsAsset('stage1-gui.squashfs');
+    const guiMeta = guiFile ? fileSha256AndMb(guiFile) : null;
+
+    return {
+      version: '0.2.0',
       channel: 'stable',
       generatedAt: new Date().toISOString(),
       controlPlaneUrl: requestBase,
       stage0: {
         ipxeVersion: '1.21.1-pepper',
-        pepperSeedVersion: '0.1.0-alpine-80tj-wifi',
-        ipxeScriptUrl: `${requestBase}/api/v1/boot/pepper.ipxe`
+        pepperSeedVersion: '0.2.0-alpine-80tj-wifi',
+        ipxeScriptUrl: `${requestBase}${routePrefix}/pepper.ipxe`
       },
       stage1: {
-        kernelUrl: `${requestBase}/api/v1/boot/vmlinuz-pepper`,
-        initramfsUrl: `${requestBase}/api/v1/boot/initramfs-stage1.img`,
-        harnessSquashfsUrl: `${requestBase}/api/v1/boot/stage1-harness.squashfs`,
+        kernelUrl: `${requestBase}${routePrefix}/vmlinuz-pepper`,
+        initramfsUrl: `${requestBase}${routePrefix}/initramfs-stage1.img`,
+        harnessSquashfsUrl: `${requestBase}${routePrefix}/stage1-harness.squashfs`,
         harnessSizeMb: stage1Meta.sizeMb,
-        harnessSha256: stage1Meta.sha256
+        harnessSha256: stage1Meta.sha256,
+        ...(guiMeta
+          ? {
+              guiSquashfsUrl: `${requestBase}${routePrefix}/stage1-gui.squashfs`,
+              guiSizeMb: guiMeta.sizeMb,
+              guiSha256: guiMeta.sha256
+            }
+          : {})
       },
       modulesCatalogUrl: `${requestBase}/api/v1/modules/manifest`
     };
-    res.json(manifest);
+  }
+
+  // =========================================================================
+  // 1. Health, Bootstrap & Stage 0/1 Netboot Manifests + Binary Assets
+  // =========================================================================
+  app.get('/api/v1/health', (_req, res) => {
+    res.json({
+      status: 'online',
+      service: 'pepperai-control-plane',
+      version: '0.2.0',
+      timestamp: new Date().toISOString()
+    });
   });
 
-  app.get('/api/v1/boot/pepper.ipxe', (req, res) => {
+  app.get('/api/v1/bootstrap', (req, res) => {
+    const kidId = typeof req.query.kidId === 'string' ? req.query.kidId : undefined;
+    const profile = kidId ? store.getProfile(kidId) : undefined;
+    const household = store.getState();
+    const allCatalog = store.getAllCatalogItems();
+    const activeProvider = household.aiProviders.activeProvider;
+
+    const safeHousehold = {
+      ...household,
+      profiles: household.profiles.map(({ pin: _pin, ...publicProfile }) => publicProfile)
+    };
+
+    res.json({
+      household: safeHousehold,
+      catalog: allCatalog.map((item) => ({
+        ...item,
+        policy: profile
+          ? evaluateLaunchPolicy({
+              profile,
+              app: item,
+              monthlySpendUsd: household.monthlySpendUsd,
+              monthlyBudgetCapUsd: household.monthlyBudgetCapUsd
+            })
+          : { allowed: true }
+      })),
+      storeCatalog: CURATED_STORE_APPS,
+      installedApps: household.installedApps,
+      aiProviders: household.aiProviders,
+      activeProviderMeta: AI_PROVIDER_META[activeProvider],
+      aiProvidersList: AI_PROVIDER_LIST,
+      miniBrowserBookmarks: household.miniBrowserBookmarks,
+      vaultConfigured: household.vaultConfigured
+    });
+  });
+
+  app.get('/api/v1/boot/manifest', (req, res) => {
+    res.json(buildBootManifest(req, '/api/v1/boot'));
+  });
+
+  app.get('/api/v1/os/manifest', (req, res) => {
+    res.json(buildBootManifest(req, '/api/v1/os'));
+  });
+
+  const handleIpxeScript = (req: Request, res: Response, prefix: '/api/v1/boot' | '/api/v1/os') => {
     const requestBase = `${req.protocol}://${req.get('host') || new URL(publicUrl).host}`;
     res.type('text/plain').send(
       [
         '#!ipxe',
-        `set base_url ${requestBase}/api/v1/boot`,
+        `set base_url ${requestBase}${prefix}`,
         'echo [PepperAi] Online! Streaming Stage 1 Pepper AI Harness into RAM...',
         `kernel \${base_url}/vmlinuz-pepper initrd=initramfs-stage1.img quiet splash pepper.control_plane=${requestBase} pepper.mode=ipxe-ethernet`,
         'initrd ${base_url}/initramfs-stage1.img',
         'boot'
       ].join('\n')
     );
-  });
+  };
 
-  // Stream real built Stage 0/1 OS binaries when present in os/netboot/out
-  for (const assetName of [
-    'stage1-harness.squashfs',
-    'vmlinuz-pepper',
-    'initramfs-stage1.img',
-    'pepper-seed-80tj-x86_64.img.gz',
-    'pepper-ipxe.iso',
-    'pepper-ipxe.efi',
-    'SHA256SUMS.txt'
-  ]) {
-    app.get(`/api/v1/boot/${assetName}`, (_req, res) => {
+  app.get('/api/v1/boot/pepper.ipxe', (req, res) => handleIpxeScript(req, res, '/api/v1/boot'));
+  app.get('/api/v1/os/pepper.ipxe', (req, res) => handleIpxeScript(req, res, '/api/v1/os'));
+
+  // Stream real built Stage 0/1 OS binaries (including stage1-gui.squashfs) on both /boot and /os prefixes
+  for (const assetName of BOOT_ASSET_FILES) {
+    const serveAsset = (_req: Request, res: Response) => {
       const filePath = resolveOsAsset(assetName);
       if (!filePath) {
         res.status(404).json({
-          error: `Boot asset ${assetName} not built yet. Run os/netboot/stage1-harness/build-stage1.sh or download from GitHub Releases.`
+          error: `Boot asset ${assetName} not built yet. Run os/netboot/build-os-images.sh or download from GitHub Releases.`
         });
         return;
       }
       res.sendFile(filePath);
-    });
+    };
+    app.get(`/api/v1/boot/${assetName}`, serveAsset);
+    app.get(`/api/v1/os/${assetName}`, serveAsset);
   }
 
   app.get('/api/v1/modules/manifest', (req, res) => {
@@ -195,8 +284,11 @@ export function createControlPlaneApp(options?: {
         name: household.name,
         pairingCode: household.pairingCode,
         monthlyBudgetCapUsd: household.monthlyBudgetCapUsd,
-        monthlySpendUsd: household.monthlySpendUsd
+        monthlySpendUsd: household.monthlySpendUsd,
+        activeAiProvider: household.aiProviders.activeProvider,
+        vaultConfigured: household.vaultConfigured
       },
+      activeProviderMeta: AI_PROVIDER_META[household.aiProviders.activeProvider],
       // Safe public roster for straight-to-login avatar tiles (PINs omitted!)
       profiles: household.profiles.map(({ pin: _pin, ...publicProfile }) => publicProfile)
     });
@@ -233,16 +325,17 @@ export function createControlPlaneApp(options?: {
 
     const { pin: _hidden, ...publicProfile } = profile;
     const household = store.getState();
+    const allCatalog = store.getAllCatalogItems();
 
     res.json({
       authenticated: true,
       sessionToken: `pepper_tok_${crypto.randomBytes(8).toString('hex')}`,
       profile: publicProfile,
-      catalog: PEPPER_CATALOG.map((app) => ({
-        ...app,
+      catalog: allCatalog.map((item) => ({
+        ...item,
         policy: evaluateLaunchPolicy({
           profile,
-          app,
+          app: item,
           monthlySpendUsd: household.monthlySpendUsd,
           monthlyBudgetCapUsd: household.monthlyBudgetCapUsd
         })
@@ -257,14 +350,15 @@ export function createControlPlaneApp(options?: {
     const kidId = typeof req.query.kidId === 'string' ? req.query.kidId : undefined;
     const profile = kidId ? store.getProfile(kidId) : undefined;
     const household = store.getState();
+    const allCatalog = store.getAllCatalogItems();
 
     res.json({
-      items: PEPPER_CATALOG.map((app) => ({
-        ...app,
+      items: allCatalog.map((item) => ({
+        ...item,
         policy: profile
           ? evaluateLaunchPolicy({
               profile,
-              app,
+              app: item,
               monthlySpendUsd: household.monthlySpendUsd,
               monthlyBudgetCapUsd: household.monthlyBudgetCapUsd
             })
@@ -290,14 +384,14 @@ export function createControlPlaneApp(options?: {
 
   app.post('/api/v1/sessions/launch', async (req, res) => {
     const { kidId, appId } = req.body || {};
+    const household = store.getState();
     const profile = store.getProfile(kidId);
-    const appItem = findCatalogItem(appId);
+    const appItem = findCatalogItem(appId, household.installedApps);
     if (!profile || !appItem) {
       res.status(404).json({ error: 'Profile or catalog app not found' });
       return;
     }
 
-    const household = store.getState();
     const policy = evaluateLaunchPolicy({
       profile,
       app: appItem,
@@ -314,7 +408,8 @@ export function createControlPlaneApp(options?: {
           appId: appItem.id,
           appTitle: appItem.title,
           computeTier: appItem.computeTier,
-          requestedReason: `${profile.name} tapped ${appItem.title} from the console grid.`
+          requestedReason: `${profile.name} tapped ${appItem.title} from the console grid.`,
+          kind: 'launch'
         });
       }
       res.status(403).json({
@@ -401,7 +496,402 @@ export function createControlPlaneApp(options?: {
   });
 
   // =========================================================================
-  // 4. Cloud Providers & Parent Companion Dashboard API
+  // 4. Dynamic App, Game & GitHub Repo Store / Installer Routes
+  // =========================================================================
+  app.get('/api/v1/store', (_req, res) => {
+    res.json(installer.getStoreCatalog());
+  });
+
+  app.post('/api/v1/store/inspect-github', async (req, res) => {
+    const repoInput =
+      typeof req.body?.repo === 'string'
+        ? req.body.repo
+        : typeof req.body?.url === 'string'
+          ? req.body.url
+          : '';
+    if (!repoInput.trim()) {
+      res.status(400).json({ error: 'repo (owner/repo or https://github.com/owner/repo) is required' });
+      return;
+    }
+    try {
+      const inspection = await installer.inspectGithubRepo(repoInput);
+      res.json({ inspection });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to inspect GitHub repository'
+      });
+    }
+  });
+
+  app.post('/api/v1/store/install', async (req, res) => {
+    try {
+      const payload = (req.body || {}) as InstallAppRequest;
+      const result = await installer.installApp(payload);
+      if (result.status === 'installed') {
+        res.status(201).json(result);
+        return;
+      }
+      if (result.status === 'pending-approval') {
+        res.status(202).json(result);
+        return;
+      }
+      res.status(403).json({
+        error: result.message,
+        ...result
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Invalid install request'
+      });
+    }
+  });
+
+  app.delete('/api/v1/store/installed/:appId', (req, res) => {
+    const removed = store.removeInstalledApp(req.params.appId);
+    if (!removed) {
+      res.status(404).json({ error: 'Installed app not found' });
+      return;
+    }
+    res.json({
+      removed: true,
+      appId: req.params.appId,
+      installedApps: store.getState().installedApps
+    });
+  });
+
+  // =========================================================================
+  // 5. Multi-AI Provider & ChatGPT Subscription Account Routes
+  // =========================================================================
+  app.get('/api/v1/ai/providers', (_req, res) => {
+    const aiState = store.getAiProvidersState();
+    res.json({
+      state: aiState,
+      activeProvider: aiState.activeProvider,
+      activeProviderMeta: AI_PROVIDER_META[aiState.activeProvider],
+      providers: AI_PROVIDER_LIST
+    });
+  });
+
+  app.put('/api/v1/ai/providers/:providerId', (req, res) => {
+    const providerId = req.params.providerId;
+    if (!isAiProviderId(providerId)) {
+      res.status(400).json({ error: `Unknown AI provider "${providerId}"` });
+      return;
+    }
+    const { apiKey, clearApiKey, model, baseUrl, accountConnected, accountEmail, setActive } =
+      (req.body || {}) as {
+        apiKey?: string;
+        clearApiKey?: boolean;
+        model?: string;
+        baseUrl?: string;
+        accountConnected?: boolean;
+        accountEmail?: string;
+        setActive?: boolean;
+      };
+
+    if (typeof baseUrl === 'string' && baseUrl.trim()) {
+      try {
+        const parsed = new URL(baseUrl.trim());
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+          res.status(400).json({ error: 'Base URL must use https:// or http://' });
+          return;
+        }
+      } catch {
+        res.status(400).json({ error: 'Invalid baseUrl format' });
+        return;
+      }
+    }
+
+    const aiState = store.updateAiProvider(providerId, {
+      apiKey,
+      clearApiKey,
+      model,
+      baseUrl,
+      accountConnected,
+      accountEmail,
+      setActive
+    });
+
+    res.json({
+      state: aiState,
+      provider: aiState.providers[providerId],
+      activeProvider: aiState.activeProvider,
+      activeProviderMeta: AI_PROVIDER_META[aiState.activeProvider]
+    });
+  });
+
+  app.post('/api/v1/ai/providers/active', (req, res) => {
+    const providerId = req.body?.providerId;
+    if (!isAiProviderId(providerId)) {
+      res.status(400).json({ error: 'Valid providerId is required' });
+      return;
+    }
+    const aiState = store.setActiveAiProvider(providerId);
+    res.json({
+      state: aiState,
+      activeProvider: aiState.activeProvider,
+      activeProviderMeta: AI_PROVIDER_META[aiState.activeProvider]
+    });
+  });
+
+  app.post('/api/v1/ai/providers/:providerId/test', async (req, res) => {
+    const providerId = req.params.providerId;
+    if (!isAiProviderId(providerId)) {
+      res.status(400).json({ error: `Unknown AI provider "${providerId}"` });
+      return;
+    }
+    const result = await pepper.testProviderConnection(providerId);
+    res.json({
+      ...result,
+      state: store.getAiProvidersState()
+    });
+  });
+
+  app.post('/api/v1/ai/detect-key', (req, res) => {
+    const rawKey = String(req.body?.rawKey ?? req.body?.key ?? '').trim();
+    if (!rawKey) {
+      res.status(400).json({ error: 'rawKey is required' });
+      return;
+    }
+
+    const detectedProvider = detectProviderFromApiKey(rawKey);
+    const saveToProvider = Boolean(req.body?.saveToProvider);
+    const setActive = Boolean(req.body?.setActive);
+    const explicitProvider = isAiProviderId(req.body?.providerId)
+      ? (req.body.providerId as AiProviderId)
+      : null;
+    const targetProvider = explicitProvider ?? detectedProvider;
+
+    let saved = false;
+    let state;
+    if (saveToProvider && targetProvider) {
+      const openRouterDefaults =
+        targetProvider === 'custom' && rawKey.startsWith('sk-or-')
+          ? { baseUrl: 'https://openrouter.ai/api/v1', model: 'openai/gpt-4o-mini' }
+          : {};
+      state = store.updateAiProvider(targetProvider, {
+        apiKey: rawKey,
+        setActive,
+        ...openRouterDefaults
+      });
+      saved = true;
+    }
+
+    const providerMeta = detectedProvider ? AI_PROVIDER_META[detectedProvider] : null;
+    const message = saved && targetProvider
+      ? `Saved ${AI_PROVIDER_META[targetProvider].name} API key${setActive ? ' and set active' : ''}.`
+      : providerMeta
+        ? `Detected ${providerMeta.name} API key.`
+        : 'Could not recognize API key prefix. Choose a provider card to save manually.';
+
+    res.json({
+      detectedProvider,
+      providerMeta,
+      maskedKey: maskApiKey(rawKey),
+      saved,
+      message,
+      ...(state ? { activeProvider: state.activeProvider, state } : {})
+    });
+  });
+
+  // =========================================================================
+  // 6. Mini Browser Bookmarks & Encrypted Parent Password Vault
+  // =========================================================================
+  app.get('/api/v1/mini-browser/bookmarks', (_req, res) => {
+    res.json({ bookmarks: store.getMiniBrowserBookmarks() });
+  });
+
+  app.post('/api/v1/mini-browser/bookmarks', (req, res) => {
+    const { title, url, category, description, requiresExternalAuthWindow, providerHint } =
+      req.body || {};
+    try {
+      const bookmark = store.addMiniBrowserBookmark({
+        title: String(title || ''),
+        url: String(url || ''),
+        category,
+        description: typeof description === 'string' ? description : undefined,
+        requiresExternalAuthWindow: Boolean(requiresExternalAuthWindow),
+        providerHint
+      });
+      res.status(201).json({
+        bookmark,
+        bookmarks: store.getMiniBrowserBookmarks()
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Invalid bookmark payload'
+      });
+    }
+  });
+
+  app.delete('/api/v1/mini-browser/bookmarks/:id', (req, res) => {
+    const removed = store.deleteMiniBrowserBookmark(req.params.id);
+    if (!removed) {
+      res.status(404).json({ error: 'Bookmark not found' });
+      return;
+    }
+    res.json({
+      removed: true,
+      id: req.params.id,
+      bookmarks: store.getMiniBrowserBookmarks()
+    });
+  });
+
+  app.get('/api/v1/vault/status', (req, res) => {
+    const token = req.get('X-Pepper-Vault-Token') || req.get('x-pepper-vault-token');
+    res.json({
+      configured: secrets.isVaultConfigured(),
+      username: secrets.getVaultUsername(),
+      unlocked: secrets.verifyVaultToken(token),
+      entryCount: secrets.getVaultEntryCount()
+    });
+  });
+
+  app.post('/api/v1/vault/setup', (req, res) => {
+    const { username, password } = (req.body || {}) as { username?: string; password?: string };
+    if (typeof username !== 'string' || typeof password !== 'string') {
+      res.status(400).json({ error: 'username and password are required' });
+      return;
+    }
+    try {
+      const session = secrets.setupVault(username, password);
+      store.refreshVaultConfigured();
+      store.addActivity({
+        kidId: 'parent-alex',
+        kidName: 'Parent',
+        kind: 'vault',
+        summary: `Initialized encrypted Parent Password Vault (${session.username}).`
+      });
+      res.status(201).json({
+        configured: true,
+        unlocked: true,
+        username: session.username,
+        vaultToken: session.vaultToken,
+        expiresAt: session.expiresAt
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Vault setup failed';
+      if (msg === 'VAULT_ALREADY_CONFIGURED') {
+        res.status(409).json({
+          error: 'Parent vault is already configured. Unlock it with your username and password.'
+        });
+        return;
+      }
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/v1/vault/unlock', (req, res) => {
+    const { username, password } = (req.body || {}) as { username?: string; password?: string };
+    if (typeof username !== 'string' || typeof password !== 'string') {
+      res.status(400).json({ error: 'username and password are required' });
+      return;
+    }
+    if (!secrets.isVaultConfigured()) {
+      res.status(400).json({ error: 'Parent vault is not set up yet. Call /api/v1/vault/setup first.' });
+      return;
+    }
+    const session = secrets.unlockVault(username, password);
+    if (!session) {
+      res.status(401).json({ error: 'Invalid parent vault username or password.' });
+      return;
+    }
+    store.addActivity({
+      kidId: 'parent-alex',
+      kidName: 'Parent',
+      kind: 'vault',
+      summary: `Unlocked Parent Password Vault (${session.username}).`
+    });
+    res.json({
+      unlocked: true,
+      username: session.username,
+      vaultToken: session.vaultToken,
+      expiresAt: session.expiresAt
+    });
+  });
+
+  app.get('/api/v1/vault/entries', (req, res) => {
+    if (!requireVaultAuth(req, res)) return;
+    res.json({ entries: secrets.listVaultEntries() });
+  });
+
+  app.post('/api/v1/vault/entries', (req, res) => {
+    if (!requireVaultAuth(req, res)) return;
+    const body = (req.body || {}) as {
+      label?: string;
+      kind?: VaultEntryKind;
+      portalUrl?: string;
+      username?: string;
+      providerId?: AiProviderId;
+      secret?: string;
+      secretValue?: string;
+      password?: string;
+      notes?: string;
+    };
+    const kind: VaultEntryKind =
+      body.kind && VALID_VAULT_KINDS.includes(body.kind) ? body.kind : 'portal-login';
+    const rawSecret =
+      typeof body.secret === 'string'
+        ? body.secret
+        : typeof body.secretValue === 'string'
+          ? body.secretValue
+          : typeof body.password === 'string'
+            ? body.password
+            : undefined;
+
+    try {
+      const entry = secrets.addVaultEntry({
+        label: String(body.label || ''),
+        kind,
+        portalUrl: typeof body.portalUrl === 'string' ? body.portalUrl : undefined,
+        username: typeof body.username === 'string' ? body.username : undefined,
+        providerId: isAiProviderId(body.providerId) ? body.providerId : undefined,
+        secret: rawSecret,
+        notes: typeof body.notes === 'string' ? body.notes : undefined
+      });
+      store.addActivity({
+        kidId: 'parent-alex',
+        kidName: 'Parent',
+        kind: 'vault',
+        summary: `Saved encrypted vault entry "${entry.label}" (${entry.kind}).`
+      });
+      res.status(201).json({
+        entry,
+        entries: secrets.listVaultEntries()
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to save vault entry'
+      });
+    }
+  });
+
+  app.post('/api/v1/vault/entries/:id/reveal', (req, res) => {
+    if (!requireVaultAuth(req, res)) return;
+    const revealed = secrets.revealVaultEntry(req.params.id);
+    if (!revealed) {
+      res.status(404).json({ error: 'Vault entry not found' });
+      return;
+    }
+    res.json({ revealed });
+  });
+
+  app.delete('/api/v1/vault/entries/:id', (req, res) => {
+    if (!requireVaultAuth(req, res)) return;
+    const removed = secrets.deleteVaultEntry(req.params.id);
+    if (!removed) {
+      res.status(404).json({ error: 'Vault entry not found' });
+      return;
+    }
+    res.json({
+      removed: true,
+      id: req.params.id,
+      entries: secrets.listVaultEntries()
+    });
+  });
+
+  // =========================================================================
+  // 7. Cloud Providers & Parent Companion Dashboard API
   // =========================================================================
   app.get('/api/v1/providers', async (_req, res) => {
     const gpuCatalog = await broker.gpuai.listGpuTypes();
@@ -415,28 +905,66 @@ export function createControlPlaneApp(options?: {
   app.get('/api/v1/parent/overview', async (_req, res) => {
     const household = store.getState();
     const gpuCatalog = await broker.gpuai.listGpuTypes();
+    const activeProvider = household.aiProviders.activeProvider;
     res.json({
       household,
       liveCloudProvisioning: store.liveCloudProvisioning,
       providers: broker.getProviderSummaries(),
       gpuAiCatalog: gpuCatalog,
-      catalog: PEPPER_CATALOG
+      catalog: store.getAllCatalogItems(),
+      storeCatalog: CURATED_STORE_APPS,
+      activeProviderMeta: AI_PROVIDER_META[activeProvider],
+      aiProvidersList: AI_PROVIDER_LIST
     });
   });
 
-  app.post('/api/v1/parent/approvals/:approvalId', (req, res) => {
+  const handleApprovalDecision = async (req: Request, res: Response) => {
+    const rawId = req.params.approvalId ?? req.params.id;
+    const approvalId = Array.isArray(rawId) ? rawId[0] : rawId;
+    if (!approvalId) {
+      res.status(400).json({ error: 'approvalId is required' });
+      return;
+    }
     const { decision } = req.body as { decision?: 'approved' | 'denied' };
     if (decision !== 'approved' && decision !== 'denied') {
       res.status(400).json({ error: 'decision must be approved or denied' });
       return;
     }
-    const resolved = store.resolveApproval(req.params.approvalId, decision);
+    const resolved = store.resolveApproval(approvalId, decision);
     if (!resolved) {
       res.status(404).json({ error: 'Approval request not found' });
       return;
     }
+
+    if (decision === 'approved' && resolved.kind === 'install' && resolved.installRequest) {
+      try {
+        const installResult = await installer.installApp({
+          ...resolved.installRequest,
+          isParentInitiated: true
+        });
+        if (installResult.app) {
+          store.approveAppForKid(resolved.kidId, installResult.app.id);
+        }
+        res.json({
+          approval: resolved,
+          installedApp: installResult.app,
+          installResult
+        });
+        return;
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Approval succeeded but install failed',
+          approval: resolved
+        });
+        return;
+      }
+    }
+
     res.json({ approval: resolved });
-  });
+  };
+
+  app.post('/api/v1/parent/approvals/:approvalId', handleApprovalDecision);
+  app.post('/api/v1/parent/approvals/:id/decide', handleApprovalDecision);
 
   app.patch('/api/v1/parent/budget', (req, res) => {
     const { monthlyBudgetCapUsd, liveCloudProvisioning } = req.body || {};
@@ -507,5 +1035,5 @@ export function createControlPlaneApp(options?: {
     });
   }
 
-  return { app, store, broker, pepper };
+  return { app, store, secrets, broker, installer, pepper };
 }

@@ -30,6 +30,9 @@ export class LinuxCpuProvider implements VmProviderAdapter {
 
   async provision(req: ProvisionRequest): Promise<ProvisionedVm> {
     const instanceId = `lcpu-${crypto.randomBytes(4).toString('hex')}`;
+    const installNote = req.installEnv?.PEPPER_INSTALL_SOURCE
+      ? ` Dynamic installer queued (${req.installEnv.PEPPER_INSTALL_SOURCE}: ${req.installEnv.PEPPER_INSTALL_REF}).`
+      : '';
     return {
       providerId: 'linux-cpu',
       instanceId,
@@ -43,7 +46,7 @@ export class LinuxCpuProvider implements VmProviderAdapter {
         latencyMs: 22,
         mode: 'interactive-sandbox'
       },
-      bootstrapNote: 'Started Linux CPU microVM with Selkies-GStreamer WebRTC and cloud save mount.'
+      bootstrapNote: `Started Linux CPU microVM with Selkies-GStreamer WebRTC and cloud save mount.${installNote}`
     };
   }
 

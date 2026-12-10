@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build-pepper-os:
-    name: Build UEFI Pepper Seed USB, Stage 1 SquashFS & iPXE + QEMU Boot Verify
+    name: Build UEFI Pepper Seed USB, Stage 1 Headless & GUI SquashFS + QEMU Boot Verify
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -43,10 +43,21 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm build
 
-      - name: Build Flashable UEFI Pepper Seed USB & Stage 1 SquashFS
+      - name: Build Flashable UEFI Pepper Seed USB & Stage 1 SquashFS (Headless + GUI Kiosk)
         env:
           PEPPER_DEFAULT_CONTROL_PLANE: ${{ inputs.control_plane_url || 'http://10.0.2.2:4321' }}
-        run: ./os/netboot/build-os-images.sh
+          PEPPER_BUILD_GUI: '1'
+        run: ./os/netboot/build-os-images.sh --with-gui
+
+      - name: Verify Stage 1 GUI Kiosk SquashFS Contents
+        run: |
+          test -s os/netboot/out/stage1-harness.squashfs
+          test -s os/netboot/out/stage1-gui.squashfs
+          unsquashfs -ll os/netboot/out/stage1-gui.squashfs > /tmp/stage1-gui-files.txt
+          grep -q 'usr/bin/cage' /tmp/stage1-gui-files.txt
+          grep -q 'usr/bin/chromium' /tmp/stage1-gui-files.txt
+          grep -q 'usr/local/bin/pepper-harnessd' /tmp/stage1-gui-files.txt
+          grep -q 'radeonsi_drv_video.so' /tmp/stage1-gui-files.txt
 
       - name: Build <2MB iPXE EFI & ISO Stubs
         run: |
@@ -69,6 +80,7 @@ jobs:
           path: |
             os/netboot/out/pepper-seed-80tj-x86_64.img.gz
             os/netboot/out/stage1-harness.squashfs
+            os/netboot/out/stage1-gui.squashfs
             os/netboot/out/vmlinuz-pepper
             os/netboot/out/initramfs-stage1.img
             os/netboot/out/pepper-harnessd-linux-x86_64
@@ -85,6 +97,7 @@ jobs:
           gh release upload "$TAG" \
             os/netboot/out/pepper-seed-80tj-x86_64.img.gz \
             os/netboot/out/stage1-harness.squashfs \
+            os/netboot/out/stage1-gui.squashfs \
             os/netboot/out/vmlinuz-pepper \
             os/netboot/out/initramfs-stage1.img \
             os/netboot/out/pepper-harnessd-linux-x86_64 \
@@ -95,6 +108,7 @@ jobs:
           gh release create "$TAG" \
             os/netboot/out/pepper-seed-80tj-x86_64.img.gz \
             os/netboot/out/stage1-harness.squashfs \
+            os/netboot/out/stage1-gui.squashfs \
             os/netboot/out/vmlinuz-pepper \
             os/netboot/out/initramfs-stage1.img \
             os/netboot/out/pepper-harnessd-linux-x86_64 \

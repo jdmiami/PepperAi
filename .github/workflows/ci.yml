@@ -52,4 +52,6 @@ jobs:
             os/netboot/stage1-harness/stage1-init.sh \
             os/netboot/stage1-harness/cage-kiosk.sh \
             os/netboot/stage1-harness/build-stage1.sh \
-            os/netboot/qemu/qemu-boot.sh
+            os/netboot/qemu/qemu-boot.sh \
+            os/vm-images/linux-cpu-webrtc/pepper-install-app.sh \
+            os/vm-images/linux-gpu-gaming/pepper-install-app.sh

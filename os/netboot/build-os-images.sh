@@ -2,19 +2,45 @@
 # PepperAi Master Rootless OS Image Builder (Works on Ubuntu 24.04 & GitHub Actions — ZERO root / ZERO loopback mount!)
 # Builds:
 #   1. os/netboot/out/pepper-harnessd-linux-x86_64   (100% static musl Rust binary)
-#   2. os/netboot/out/stage1-harness.squashfs        (Alpine 3.21 + static pepper-harnessd RAM rootfs)
-#   3. os/netboot/out/vmlinuz-pepper                 (Alpine 3.21 linux-lts kernel for iPXE & Pepper Seed)
-#   4. os/netboot/out/initramfs-stage1.img           (Pepper Seed Wi-Fi + Lenovo 80TJ firmware initramfs)
-#   5. os/netboot/out/pepper-seed-80tj-x86_64.img    (Flashable GPT + FAT32 UEFI USB image for Lenovo 80TJ & any x86_64 PC)
-#   6. os/netboot/out/pepper-seed-80tj-x86_64.img.gz (Gzipped USB image ready for Rufus / balenaEtcher)
-#   7. os/netboot/out/SHA256SUMS.txt                 (Cryptographic checksums of all artifacts)
+#   2. os/netboot/out/stage1-harness.squashfs        (Tiny ~6MB Alpine 3.21 headless RAM rootfs for QEMU/CI selftest)
+#   3. os/netboot/out/stage1-gui.squashfs            (Full Alpine 3.21 Cage + Chromium + radeonsi VA-API Wayland Kiosk rootfs)
+#   4. os/netboot/out/vmlinuz-pepper                 (Alpine 3.21 linux-lts kernel for iPXE & Pepper Seed)
+#   5. os/netboot/out/initramfs-stage1.img           (Pepper Seed Wi-Fi + Lenovo 80TJ firmware initramfs)
+#   6. os/netboot/out/pepper-seed-80tj-x86_64.img    (Flashable GPT + FAT32 UEFI USB image for Lenovo 80TJ & any x86_64 PC)
+#   7. os/netboot/out/pepper-seed-80tj-x86_64.img.gz (Gzipped USB image ready for Rufus / balenaEtcher)
+#   8. os/netboot/out/SHA256SUMS.txt                 (Cryptographic checksums of all artifacts)
+#
+# Usage:
+#   ./os/netboot/build-os-images.sh [--with-gui | --no-gui]
+#   PEPPER_BUILD_GUI=0 ./os/netboot/build-os-images.sh
 set -euo pipefail
+
+PEPPER_BUILD_GUI="${PEPPER_BUILD_GUI:-1}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --with-gui) PEPPER_BUILD_GUI=1 ;;
+    --no-gui) PEPPER_BUILD_GUI=0 ;;
+    -h|--help)
+      echo "Usage: $0 [--with-gui | --no-gui]"
+      echo "  --with-gui   Build both stage1-harness.squashfs and stage1-gui.squashfs (default)"
+      echo "  --no-gui     Skip stage1-gui.squashfs (build headless stage1-harness.squashfs + USB seed only)"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 1
+      ;;
+  esac
+  shift
+done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 OUT_DIR="${SCRIPT_DIR}/out"
 ALPINE_BRANCH="${ALPINE_BRANCH:-v3.21}"
-ALPINE_REPO="https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}/main"
+ALPINE_MIRROR="${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}"
+ALPINE_MAIN_REPO="${ALPINE_MIRROR}/${ALPINE_BRANCH}/main"
+ALPINE_COMMUNITY_REPO="${ALPINE_MIRROR}/${ALPINE_BRANCH}/community"
 DEFAULT_CONTROL_PLANE="${PEPPER_DEFAULT_CONTROL_PLANE:-http://10.0.2.2:4321}"
 
 mkdir -p "$OUT_DIR"
@@ -24,12 +50,13 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 echo "============================================================"
 echo "  PepperAi OS Image Builder (Alpine ${ALPINE_BRANCH} x86_64)"
 echo "  Reference Target: Lenovo IdeaPad 110-15ACL (80TJ / 4GB)"
+echo "  Build Graphical Stage 1 Kiosk: ${PEPPER_BUILD_GUI}"
 echo "============================================================"
 
 # ----------------------------------------------------------------------------
 # 1. Build 100% static musl Rust pepper-harnessd binary
 # ----------------------------------------------------------------------------
-echo "[1/6] Building 100% static musl pepper-harnessd..."
+echo "[1/7] Building 100% static musl pepper-harnessd..."
 if rustup target list --installed | grep -q '^x86_64-unknown-linux-musl$'; then
   cargo build --release --target x86_64-unknown-linux-musl \
     --manifest-path "${REPO_ROOT}/packages/harness-daemon/Cargo.toml"
@@ -45,10 +72,10 @@ echo "      Built pepper-harnessd ($(du -h "${OUT_DIR}/pepper-harnessd-linux-x86
 # ----------------------------------------------------------------------------
 # 2. Fetch Alpine static apk tool (rootless package resolver)
 # ----------------------------------------------------------------------------
-echo "[2/6] Fetching Alpine ${ALPINE_BRANCH} apk-tools-static..."
-curl -fsSL "${ALPINE_REPO}/x86_64/APKINDEX.tar.gz" -o "${WORK_DIR}/APKINDEX.tar.gz"
+echo "[2/7] Fetching Alpine ${ALPINE_BRANCH} apk-tools-static..."
+curl -fsSL "${ALPINE_MAIN_REPO}/x86_64/APKINDEX.tar.gz" -o "${WORK_DIR}/APKINDEX.tar.gz"
 APK_STATIC_VER="$(tar -xzO -f "${WORK_DIR}/APKINDEX.tar.gz" APKINDEX | awk '/^P:apk-tools-static$/ {getline; sub(/^V:/,""); print}')"
-curl -fsSL "${ALPINE_REPO}/x86_64/apk-tools-static-${APK_STATIC_VER}.apk" -o "${WORK_DIR}/apk-static.apk"
+curl -fsSL "${ALPINE_MAIN_REPO}/x86_64/apk-tools-static-${APK_STATIC_VER}.apk" -o "${WORK_DIR}/apk-static.apk"
 mkdir -p "${WORK_DIR}/apk-bin"
 tar -xzf "${WORK_DIR}/apk-static.apk" -C "${WORK_DIR}/apk-bin" sbin/apk.static 2>/dev/null
 APK_BIN="${WORK_DIR}/apk-bin/sbin/apk.static"
@@ -59,7 +86,8 @@ apk_install() {
   shift
   mkdir -p "${root_dir}"
   "$APK_BIN" \
-    -X "$ALPINE_REPO" \
+    --repository "$ALPINE_MAIN_REPO" \
+    --repository "$ALPINE_COMMUNITY_REPO" \
     --arch x86_64 \
     --allow-untrusted \
     --no-scripts \
@@ -69,39 +97,96 @@ apk_install() {
     add "$@" >/dev/null
 }
 
+install_busybox_applets() {
+  local root_dir="$1"
+  for applet in \
+    sh ash ls cat cp mv rm mkdir rmdir ln chmod chown mount umount ip awk sed grep \
+    sleep echo kill sync poweroff reboot sha256sum tar gzip hostname ps env id stat \
+    readlink dirname basename tr head tail cut find which test true false printf \
+    mktemp date wc pgrep pkill setsid touch tee sort uniq xargs df free uname dmesg mknod; do
+    if [ ! -e "${root_dir}/bin/${applet}" ] \
+      && [ ! -e "${root_dir}/usr/bin/${applet}" ] \
+      && [ ! -e "${root_dir}/sbin/${applet}" ] \
+      && [ ! -e "${root_dir}/usr/sbin/${applet}" ]; then
+      ln -sf /bin/busybox "${root_dir}/bin/${applet}"
+    fi
+  done
+  [ -e "${root_dir}/sbin/poweroff" ] || ln -sf /bin/busybox "${root_dir}/sbin/poweroff"
+  [ -e "${root_dir}/sbin/reboot" ] || ln -sf /bin/busybox "${root_dir}/sbin/reboot"
+}
+
+install_stage1_overlay_files() {
+  local root_dir="$1"
+  local profile="$2"
+  mkdir -p "${root_dir}"/{bin,sbin,usr/bin,usr/sbin,usr/local/bin,proc,sys,dev,run/pepper/modules,run/dbus,run/udev,var/lib/dbus,tmp,etc,root}
+  install_busybox_applets "$root_dir"
+
+  cp "${OUT_DIR}/pepper-harnessd-linux-x86_64" "${root_dir}/usr/local/bin/pepper-harnessd"
+  cp "${SCRIPT_DIR}/stage1-harness/cage-kiosk.sh" "${root_dir}/usr/local/bin/cage-kiosk.sh"
+  cp "${SCRIPT_DIR}/pepper-seed/pepper-hydrate.sh" "${root_dir}/usr/local/bin/pepper-hydrate.sh"
+  cp "${SCRIPT_DIR}/stage1-harness/stage1-init.sh" "${root_dir}/sbin/init"
+  chmod +x \
+    "${root_dir}/usr/local/bin/pepper-harnessd" \
+    "${root_dir}/usr/local/bin/cage-kiosk.sh" \
+    "${root_dir}/usr/local/bin/pepper-hydrate.sh" \
+    "${root_dir}/sbin/init"
+  echo "$profile" > "${root_dir}/etc/pepper-stage1-profile"
+}
+
 # ----------------------------------------------------------------------------
-# 3. Build Stage 1 RAM Harness SquashFS (stage1-harness.squashfs)
+# 3. Build Stage 1 Headless RAM Harness SquashFS (stage1-harness.squashfs)
 # ----------------------------------------------------------------------------
-echo "[3/6] Building Stage 1 Pepper AI Harness rootfs & squashfs..."
+echo "[3/7] Building Stage 1 headless Pepper AI Harness rootfs & squashfs..."
 STAGE1_ROOT="${WORK_DIR}/stage1-root"
 apk_install "$STAGE1_ROOT" \
   alpine-baselayout busybox musl curl jq ca-certificates-bundle
 
-# Create BusyBox applets symlinks inside Stage 1 rootfs without chroot
-mkdir -p "${STAGE1_ROOT}"/{bin,sbin,usr/bin,usr/sbin,usr/local/bin,proc,sys,dev,run/pepper/modules,tmp,etc}
-for applet in sh ash ls cat cp mv rm mkdir rmdir ln chmod mount umount ip awk sed grep sleep echo kill sync poweroff reboot sha256sum tar gzip hostname ps env; do
-  ln -sf /bin/busybox "${STAGE1_ROOT}/bin/${applet}"
-done
-ln -sf /bin/busybox "${STAGE1_ROOT}/sbin/poweroff"
-ln -sf /bin/busybox "${STAGE1_ROOT}/sbin/reboot"
-
-cp "${OUT_DIR}/pepper-harnessd-linux-x86_64" "${STAGE1_ROOT}/usr/local/bin/pepper-harnessd"
-cp "${SCRIPT_DIR}/stage1-harness/cage-kiosk.sh" "${STAGE1_ROOT}/usr/local/bin/cage-kiosk.sh"
-cp "${SCRIPT_DIR}/pepper-seed/pepper-hydrate.sh" "${STAGE1_ROOT}/usr/local/bin/pepper-hydrate.sh"
-cp "${SCRIPT_DIR}/stage1-harness/stage1-init.sh" "${STAGE1_ROOT}/sbin/init"
-chmod +x \
-  "${STAGE1_ROOT}/usr/local/bin/pepper-harnessd" \
-  "${STAGE1_ROOT}/usr/local/bin/cage-kiosk.sh" \
-  "${STAGE1_ROOT}/usr/local/bin/pepper-hydrate.sh" \
-  "${STAGE1_ROOT}/sbin/init"
+install_stage1_overlay_files "$STAGE1_ROOT" "headless"
+rm -rf "${STAGE1_ROOT}/var/cache/apk"/*
 
 mksquashfs "$STAGE1_ROOT" "${OUT_DIR}/stage1-harness.squashfs" -comp zstd -noappend -quiet
 echo "      Built stage1-harness.squashfs ($(du -h "${OUT_DIR}/stage1-harness.squashfs" | awk '{print $1}'))"
 
 # ----------------------------------------------------------------------------
-# 4. Build Stage 0 Pepper Seed Kernel + Initramfs (with Lenovo 80TJ Wi-Fi/AMD firmware)
+# 4. Build Stage 1 Graphical Wayland Kiosk SquashFS (stage1-gui.squashfs)
 # ----------------------------------------------------------------------------
-echo "[4/6] Building Stage 0 Pepper Seed kernel + initramfs (Lenovo 80TJ + generic x86_64)..."
+if [ "$PEPPER_BUILD_GUI" = "1" ]; then
+  echo "[4/7] Building Stage 1 Graphical Wayland Kiosk rootfs (Cage + Chromium + radeonsi VA-API)..."
+  STAGE1_GUI_ROOT="${WORK_DIR}/stage1-gui-root"
+  apk_install "$STAGE1_GUI_ROOT" \
+    alpine-baselayout busybox musl ca-certificates ca-certificates-bundle curl jq bash \
+    dbus seatd eudev cage chromium \
+    mesa-dri-gallium mesa-va-gallium mesa-egl mesa-gl mesa-gbm libva \
+    font-dejavu alsa-utils wireguard-tools iproute2
+
+  install_stage1_overlay_files "$STAGE1_GUI_ROOT" "gui"
+
+  # Ensure system groups/users exist (apk.static --no-scripts skips pre-install hooks)
+  grep -q '^messagebus:' "${STAGE1_GUI_ROOT}/etc/group" 2>/dev/null || echo "messagebus:x:101:messagebus" >> "${STAGE1_GUI_ROOT}/etc/group"
+  grep -q '^messagebus:' "${STAGE1_GUI_ROOT}/etc/passwd" 2>/dev/null || echo "messagebus:x:100:101:messagebus:/dev/null:/sbin/nologin" >> "${STAGE1_GUI_ROOT}/etc/passwd"
+  grep -q '^seat:' "${STAGE1_GUI_ROOT}/etc/group" 2>/dev/null || echo "seat:x:102:root" >> "${STAGE1_GUI_ROOT}/etc/group"
+  grep -q '^video:' "${STAGE1_GUI_ROOT}/etc/group" 2>/dev/null || echo "video:x:27:root" >> "${STAGE1_GUI_ROOT}/etc/group"
+  grep -q '^input:' "${STAGE1_GUI_ROOT}/etc/group" 2>/dev/null || echo "input:x:28:root" >> "${STAGE1_GUI_ROOT}/etc/group"
+  grep -q '^audio:' "${STAGE1_GUI_ROOT}/etc/group" 2>/dev/null || echo "audio:x:18:root" >> "${STAGE1_GUI_ROOT}/etc/group"
+
+  # Trim docs/apk cache to save RAM on 4GB thin clients (Lenovo 80TJ)
+  rm -rf \
+    "${STAGE1_GUI_ROOT}/var/cache/apk"/* \
+    "${STAGE1_GUI_ROOT}/usr/share/man" \
+    "${STAGE1_GUI_ROOT}/usr/share/doc" \
+    "${STAGE1_GUI_ROOT}/usr/share/gtk-doc"
+
+  mksquashfs "$STAGE1_GUI_ROOT" "${OUT_DIR}/stage1-gui.squashfs" \
+    -comp zstd -Xcompression-level 15 -noappend -quiet
+  echo "      Built stage1-gui.squashfs ($(du -h "${OUT_DIR}/stage1-gui.squashfs" | awk '{print $1}'))"
+else
+  echo "[4/7] Skipping Stage 1 Graphical Wayland Kiosk image (PEPPER_BUILD_GUI=0)"
+fi
+
+# ----------------------------------------------------------------------------
+# 5. Build Stage 0 Pepper Seed Kernel + Initramfs (with Lenovo 80TJ Wi-Fi/AMD firmware)
+# ----------------------------------------------------------------------------
+echo "[5/7] Building Stage 0 Pepper Seed kernel + initramfs (Lenovo 80TJ + generic x86_64)..."
 SEED_FULL="${WORK_DIR}/seed-full"
 apk_install "$SEED_FULL" \
   alpine-baselayout busybox musl kmod curl jq ca-certificates-bundle \
@@ -246,9 +331,9 @@ chmod +x \
 echo "      Built initramfs-stage1.img ($(du -h "${OUT_DIR}/initramfs-stage1.img" | awk '{print $1}'))"
 
 # ----------------------------------------------------------------------------
-# 5. Build Flashable UEFI GPT + FAT32 USB Disk Image (pepper-seed-80tj-x86_64.img)
+# 6. Build Flashable UEFI GPT + FAT32 USB Disk Image (pepper-seed-80tj-x86_64.img)
 # ----------------------------------------------------------------------------
-echo "[5/6] Building flashable UEFI GPT FAT32 USB image (rootless via GRUB2 + mtools)..."
+echo "[6/7] Building flashable UEFI GPT FAT32 USB image (rootless via GRUB2 + mtools)..."
 
 GRUB_MENU="${WORK_DIR}/pepper-menu.cfg"
 cat <<EOF > "$GRUB_MENU"
@@ -304,6 +389,10 @@ cat <<EOF > "${WORK_DIR}/pepper-config.env"
 # PepperAi Thin-Client Configuration (Editable in Windows Notepad!)
 # Point this to your hosted PepperAi Control Plane URL or home LAN IP:
 PEPPER_CONTROL_PLANE=${DEFAULT_CONTROL_PLANE}
+# Stage 1 OS image profile loaded into RAM on boot:
+#   gui      -> Full Wayland Cage + Chromium kiosk (AMD Radeon R4 VA-API tuned for Lenovo 80TJ)
+#   headless -> Tiny ~6MB console-only harness image (for serial/QEMU debugging)
+PEPPER_STAGE1_PROFILE=gui
 EOF
 
 cat <<'EOF' > "${WORK_DIR}/pepper-wifi.conf.example"
@@ -320,7 +409,8 @@ cat <<'EOF' > "${WORK_DIR}/README_LENOVO_80TJ.txt"
 1. OPTIONAL WI-FI SETUP (in Windows Notepad right now!):
    - Rename "pepper-wifi.conf.example" -> "pepper-wifi.conf"
    - Enter your home Wi-Fi name and password.
-   - Edit "pepper-config.env" with your PepperAi Control Plane URL.
+   - Edit "pepper-config.env" with your PepperAi Control Plane URL
+     and optional PEPPER_STAGE1_PROFILE=gui (or headless).
 
 2. NON-DESTRUCTIVE BOOT (keeps Windows 10 100% untouched!):
    - Power off the Lenovo IdeaPad 110 completely.
@@ -368,17 +458,24 @@ dd if="$FAT_IMG" of="$DISK_IMG" bs=1M seek=1 conv=notrunc status=none
 gzip -9 -c "$DISK_IMG" > "${OUT_DIR}/pepper-seed-80tj-x86_64.img.gz"
 
 # ----------------------------------------------------------------------------
-# 6. Generate SHA256SUMS.txt
+# 7. Generate SHA256SUMS.txt
 # ----------------------------------------------------------------------------
-echo "[6/6] Computing SHA256SUMS.txt..."
+echo "[7/7] Computing SHA256SUMS.txt..."
+SUM_FILES=(
+  pepper-seed-80tj-x86_64.img.gz
+  stage1-harness.squashfs
+)
+if [ "$PEPPER_BUILD_GUI" = "1" ] && [ -f "${OUT_DIR}/stage1-gui.squashfs" ]; then
+  SUM_FILES+=(stage1-gui.squashfs)
+fi
+SUM_FILES+=(
+  vmlinuz-pepper
+  initramfs-stage1.img
+  pepper-harnessd-linux-x86_64
+)
 (
   cd "$OUT_DIR"
-  sha256sum \
-    pepper-seed-80tj-x86_64.img.gz \
-    stage1-harness.squashfs \
-    vmlinuz-pepper \
-    initramfs-stage1.img \
-    pepper-harnessd-linux-x86_64 > SHA256SUMS.txt
+  sha256sum "${SUM_FILES[@]}" > SHA256SUMS.txt
 )
 
 echo ""

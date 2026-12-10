@@ -1,14 +1,16 @@
 #!/bin/sh
-# PepperAi Stage 1 — RAM-Resident Pepper AI Harness Init (/sbin/init inside stage1-harness.squashfs)
+# PepperAi Stage 1 — RAM-Resident Pepper AI Harness Init (/sbin/init inside Stage 1 squashfs)
 # Immediately brings up pepper-harnessd, announces online presence to the Control Plane,
-# hydrates the initial console loading module into /run/pepper/modules, and launches the Console Shell.
+# hydrates the initial console loading module into /run/pepper/modules, and launches
+# either the graphical Cage + Chromium Wayland Kiosk (stage1-gui.squashfs) or Console Shell.
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 mount -t proc proc /proc 2>/dev/null || true
 mount -t sysfs sysfs /sys 2>/dev/null || true
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-mkdir -p /run/pepper/modules /tmp /etc
+mkdir -p /run/pepper/modules /run/dbus /run/udev /var/lib/dbus /tmp /etc
+chmod 1777 /tmp 2>/dev/null || true
 
 if [ -f /run/pepper/resolv.conf ]; then
   cp /run/pepper/resolv.conf /etc/resolv.conf 2>/dev/null || true
@@ -17,10 +19,22 @@ fi
 PEPPER_CONTROL_PLANE="http://10.0.2.2:4321"
 PEPPER_MODE="pepper-seed-wifi"
 PEPPER_SELFTEST="0"
+PEPPER_STAGE1_PROFILE=""
 
 if [ -f /run/pepper/runtime.env ]; then
   # shellcheck disable=SC1091
   . /run/pepper/runtime.env
+fi
+
+if [ -z "$PEPPER_STAGE1_PROFILE" ] && [ -f /etc/pepper-stage1-profile ]; then
+  PEPPER_STAGE1_PROFILE="$(cat /etc/pepper-stage1-profile 2>/dev/null || echo headless)"
+fi
+if [ -z "$PEPPER_STAGE1_PROFILE" ]; then
+  if command -v cage >/dev/null 2>&1 && { command -v chromium >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1; }; then
+    PEPPER_STAGE1_PROFILE="gui"
+  else
+    PEPPER_STAGE1_PROFILE="headless"
+  fi
 fi
 
 echo ""
@@ -28,11 +42,13 @@ echo "=========================================================="
 echo "  PepperAi Stage 1 — AI Harness Running in RAM"
 echo "  Control Plane: ${PEPPER_CONTROL_PLANE}"
 echo "  Boot Mode:     ${PEPPER_MODE}"
+echo "  Stage 1 Type:  ${PEPPER_STAGE1_PROFILE}"
 echo "=========================================================="
 
 export PEPPER_CONTROL_PLANE
 export PEPPER_DEVICE_ID="dev-lenovo-80tj-live"
 export PEPPER_MODULES_DIR="/run/pepper/modules"
+export PEPPER_STAGE1_PROFILE
 
 /usr/local/bin/pepper-harnessd \
   --control-plane "$PEPPER_CONTROL_PLANE" \
@@ -64,12 +80,15 @@ if [ "$PEPPER_SELFTEST" = "1" ]; then
   poweroff -f
 fi
 
-# Launch graphical Cage Wayland Kiosk straight to login if installed in Stage 1 image
-if command -v cage >/dev/null 2>&1 && command -v chromium >/dev/null 2>&1; then
+# Launch graphical Cage Wayland Kiosk straight to login if installed and not forced headless
+if [ "$PEPPER_STAGE1_PROFILE" != "headless" ] \
+  && command -v cage >/dev/null 2>&1 \
+  && { command -v chromium >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1; }; then
+  export PEPPER_HARNESS_PID="$HARNESS_PID"
   exec /usr/local/bin/cage-kiosk.sh
 fi
 
 echo ""
-echo "PepperAi Stage 1 Console Shell active (graphical kiosk binary loads on full Stage 1 UI bundle)."
+echo "PepperAi Stage 1 Console Shell active (graphical kiosk runs automatically on stage1-gui.squashfs)."
 echo "Local Harness Daemon listening on http://127.0.0.1:4322/status"
 exec /bin/sh
