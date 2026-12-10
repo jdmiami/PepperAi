@@ -67,6 +67,12 @@ jobs:
           gzip -dc os/netboot/out/initramfs-stage1.img | cpio -it 2>/dev/null > /tmp/initramfs-files.txt
           grep -q 'wireguard\.ko' /tmp/initramfs-files.txt
           grep -q 'tun\.ko' /tmp/initramfs-files.txt
+          grep -q 'ext4\.ko' /tmp/initramfs-files.txt
+          grep -q 'sgdisk' /tmp/initramfs-files.txt
+          grep -q 'partx' /tmp/initramfs-files.txt
+          grep -q 'mkfs\.ext4' /tmp/initramfs-files.txt
+          grep -q 'unsquashfs' /tmp/initramfs-files.txt
+          grep -q 'usb-install\.sh' /tmp/initramfs-files.txt
 
       - name: Build <2MB iPXE EFI & ISO Stubs
         run: |

@@ -175,28 +175,33 @@ if [ "$PEPPER_BUILD_GUI" = "1" ]; then
   grep -q '^input:' "${STAGE1_GUI_ROOT}/etc/group" 2>/dev/null || echo "input:x:28:root" >> "${STAGE1_GUI_ROOT}/etc/group"
   grep -q '^audio:' "${STAGE1_GUI_ROOT}/etc/group" 2>/dev/null || echo "audio:x:18:root" >> "${STAGE1_GUI_ROOT}/etc/group"
 
-  # Trim docs/apk cache to save RAM on 4GB thin clients (Lenovo 80TJ)
+  # Trim docs, non-English Chromium locales, and apk cache to shrink download & USB footprint
   rm -rf \
     "${STAGE1_GUI_ROOT}/var/cache/apk"/* \
     "${STAGE1_GUI_ROOT}/usr/share/man" \
     "${STAGE1_GUI_ROOT}/usr/share/doc" \
-    "${STAGE1_GUI_ROOT}/usr/share/gtk-doc"
+    "${STAGE1_GUI_ROOT}/usr/share/gtk-doc" \
+    "${STAGE1_GUI_ROOT}/usr/share/locale"
+  if [ -d "${STAGE1_GUI_ROOT}/usr/lib/chromium/locales" ]; then
+    find "${STAGE1_GUI_ROOT}/usr/lib/chromium/locales" -type f ! -name 'en-US.pak' -delete 2>/dev/null || true
+  fi
 
   mksquashfs "$STAGE1_GUI_ROOT" "${OUT_DIR}/stage1-gui.squashfs" \
-    -comp zstd -Xcompression-level 15 -noappend -quiet
+    -comp xz -Xbcj x86 -b 1M -noappend -quiet
   echo "      Built stage1-gui.squashfs ($(du -h "${OUT_DIR}/stage1-gui.squashfs" | awk '{print $1}'))"
 else
   echo "[4/7] Skipping Stage 1 Graphical Wayland Kiosk image (PEPPER_BUILD_GUI=0)"
 fi
 
 # ----------------------------------------------------------------------------
-# 5. Build Stage 0 Pepper Seed Kernel + Initramfs (with Lenovo 80TJ Wi-Fi/AMD firmware)
+# 5. Build Stage 0 Pepper Seed Kernel + Initramfs (with Lenovo 80TJ Wi-Fi/AMD firmware + USB Persistent Installer)
 # ----------------------------------------------------------------------------
 echo "[5/7] Building Stage 0 Pepper Seed kernel + initramfs (Lenovo 80TJ + generic x86_64)..."
 SEED_FULL="${WORK_DIR}/seed-full"
 apk_install "$SEED_FULL" \
   alpine-baselayout busybox musl kmod curl jq ca-certificates-bundle \
   wpa_supplicant iw wireless-regdb \
+  sgdisk partx e2fsprogs squashfs-tools \
   linux-lts \
   linux-firmware-ath10k \
   linux-firmware-rtlwifi \
@@ -208,9 +213,9 @@ cp "${SEED_FULL}/boot/vmlinuz-lts" "${OUT_DIR}/vmlinuz-pepper"
 KVER="$(basename "${SEED_FULL}"/lib/modules/*)"
 echo "      Alpine kernel: ${KVER} ($(du -h "${OUT_DIR}/vmlinuz-pepper" | awk '{print $1}'))"
 
-# Assemble lean initramfs keeping ONLY essential storage/net/Wi-Fi/GPU/audio/gamepad modules & firmware
+# Assemble lean initramfs keeping ONLY essential storage/net/Wi-Fi/GPU/audio/gamepad/USB-install tools & modules
 SEED_INIT="${WORK_DIR}/seed-initramfs"
-mkdir -p "${SEED_INIT}"/{bin,sbin,usr/bin,usr/sbin,usr/local/bin,usr/share/udhcpc,lib,usr/lib,etc/ssl/certs,proc,sys,dev,run/pepper,mnt/seed,mnt/stage1,mnt/newroot,tmp}
+mkdir -p "${SEED_INIT}"/{bin,sbin,usr/bin,usr/sbin,usr/local/bin,usr/share/udhcpc,lib,usr/lib,etc/ssl/certs,proc,sys,dev,run/pepper,mnt/seed,mnt/usbdata,mnt/stage1,mnt/newroot,tmp}
 
 # Copy userspace binaries & shared libraries
 cp -a "${SEED_FULL}/bin/busybox" "${SEED_INIT}/bin/busybox"
@@ -218,11 +223,14 @@ cp -a "${SEED_FULL}/lib"/ld-musl-*.so* "${SEED_INIT}/lib/" 2>/dev/null || true
 cp -a "${SEED_FULL}/lib"/libc.musl-*.so* "${SEED_INIT}/lib/" 2>/dev/null || true
 cp -a "${SEED_FULL}/usr/lib"/*.so* "${SEED_INIT}/usr/lib/" 2>/dev/null || true
 cp -a "${SEED_FULL}/lib"/*.so* "${SEED_INIT}/lib/" 2>/dev/null || true
-for bin in /usr/bin/curl /usr/bin/jq /usr/sbin/wpa_supplicant /usr/sbin/wpa_passphrase /usr/sbin/iw /bin/kmod; do
-  if [ -e "${SEED_FULL}${bin}" ]; then
-    mkdir -p "${SEED_INIT}$(dirname "$bin")"
-    cp -a "${SEED_FULL}${bin}" "${SEED_INIT}${bin}"
-  fi
+for name in curl jq wpa_supplicant wpa_passphrase iw kmod sgdisk partx mkfs.ext4 mke2fs e2fsck fsck.ext4 unsquashfs; do
+  for dir in /usr/bin /usr/sbin /bin /sbin; do
+    if [ -e "${SEED_FULL}${dir}/${name}" ]; then
+      mkdir -p "${SEED_INIT}${dir}"
+      cp -a "${SEED_FULL}${dir}/${name}" "${SEED_INIT}${dir}/${name}"
+      break
+    fi
+  done
 done
 for kcmd in modprobe insmod rmmod lsmod depmod; do
   ln -sf /bin/kmod "${SEED_INIT}/bin/${kcmd}"
@@ -232,7 +240,7 @@ cp -a "${SEED_FULL}/etc/ssl" "${SEED_INIT}/etc/" 2>/dev/null || true
 cp -a "${SEED_FULL}/etc/ca-certificates"* "${SEED_INIT}/etc/" 2>/dev/null || true
 
 # BusyBox symlinks
-for applet in sh ash ls cat cp mv rm mkdir rmdir ln chmod mount umount switch_root ip udhcpc awk sed grep sleep echo kill sync poweroff reboot sha256sum tar gzip hostname mkswap swapon stty printf readlink dirname basename tr head tail cut find; do
+for applet in sh ash ls cat cp mv rm mkdir rmdir ln chmod chown mount umount switch_root ip udhcpc awk sed grep sleep echo kill sync poweroff reboot sha256sum tar gzip hostname mkswap swapon stty printf readlink dirname basename tr head tail cut find blockdev; do
   ln -sf /bin/busybox "${SEED_INIT}/bin/${applet}"
 done
 ln -sf /bin/busybox "${SEED_INIT}/sbin/switch_root"
@@ -247,7 +255,7 @@ MOD_DST="${SEED_INIT}/lib/modules/${KVER}"
 mkdir -p "${MOD_DST}"
 cp -a "${MOD_SRC}"/modules.builtin* "${MOD_SRC}/modules.order" "${MOD_DST}/" 2>/dev/null || true
 
-TARGET_MODULES="af_packet zram loop squashfs overlay vfat nls_cp437 nls_iso8859-1 nls_utf8 \
+TARGET_MODULES="af_packet zram loop squashfs overlay ext4 vfat nls_cp437 nls_iso8859-1 nls_utf8 \
   tun udp_tunnel ip6_udp_tunnel wireguard \
   xhci_pci ehci_pci ohci_pci usb_storage uas sd_mod virtio_blk virtio_pci \
   virtio_net r8169 e1000 e1000e \
@@ -324,11 +332,13 @@ cp -a \
 cp "${SCRIPT_DIR}/pepper-seed/init" "${SEED_INIT}/init"
 cp "${SCRIPT_DIR}/pepper-seed/wifi-setup.sh" "${SEED_INIT}/usr/local/bin/wifi-setup.sh"
 cp "${SCRIPT_DIR}/pepper-seed/pepper-hydrate.sh" "${SEED_INIT}/usr/local/bin/pepper-hydrate.sh"
+cp "${SCRIPT_DIR}/pepper-seed/usb-install.sh" "${SEED_INIT}/usr/local/bin/usb-install.sh"
 cp "${SCRIPT_DIR}/pepper-seed/udhcpc.script" "${SEED_INIT}/usr/share/udhcpc/default.script"
 chmod +x \
   "${SEED_INIT}/init" \
   "${SEED_INIT}/usr/local/bin/wifi-setup.sh" \
   "${SEED_INIT}/usr/local/bin/pepper-hydrate.sh" \
+  "${SEED_INIT}/usr/local/bin/usb-install.sh" \
   "${SEED_INIT}/usr/share/udhcpc/default.script"
 
 (
@@ -347,10 +357,17 @@ cat <<EOF > "$GRUB_MENU"
 set timeout=2
 set default=0
 
-menuentry "PepperAi Console OS (Lenovo IdeaPad 110 80TJ / Standard Wi-Fi & LAN)" {
+menuentry "PepperAi Console OS (Lenovo IdeaPad 110 80TJ / Persistent USB + Wi-Fi & LAN)" {
     insmod gzio
     insmod linux
     linux /boot/vmlinuz-lts console=tty1 console=ttyS0,115200 pepper.mode=pepper-seed-wifi pepper.control_plane=${DEFAULT_CONTROL_PLANE}
+    initrd /boot/initramfs-pepper-seed.img
+}
+
+menuentry "PepperAi RAM-Only Mode (Stateless, Do Not Expand USB)" {
+    insmod gzio
+    insmod linux
+    linux /boot/vmlinuz-lts console=tty1 console=ttyS0,115200 pepper.mode=pepper-seed-wifi pepper.ram_only=1 pepper.control_plane=${DEFAULT_CONTROL_PLANE}
     initrd /boot/initramfs-pepper-seed.img
 }
 
@@ -396,10 +413,16 @@ cat <<EOF > "${WORK_DIR}/pepper-config.env"
 # PepperAi Thin-Client Configuration (Editable in Windows Notepad!)
 # Point this to your hosted PepperAi Control Plane URL or home LAN IP:
 PEPPER_CONTROL_PLANE=${DEFAULT_CONTROL_PLANE}
-# Stage 1 OS image profile loaded into RAM on boot:
-#   gui      -> Full Wayland Cage + Chromium kiosk (AMD Radeon R4 VA-API tuned for Lenovo 80TJ)
+# Stage 1 OS image profile:
+#   gui      -> Full Wayland Cage + Chromium + Moonlight-Qt kiosk (Lenovo 80TJ AMD VA-API)
 #   headless -> Tiny ~6MB console-only harness image (for serial/QEMU debugging)
 PEPPER_STAGE1_PROFILE=gui
+# Persistent USB install mode:
+#   0 (default) -> First boot auto-expands USB Partition 2 (PEPPERDATA) & decompresses OS ONCE
+#                  onto the USB stick (0MB RAM wasted, keeps ChatGPT/Gemini logins across reboots,
+#                  never touches your laptop's internal Windows 10 hard drive!)
+#   1           -> Stateless RAM-only mode (does not create Partition 2)
+PEPPER_RAM_ONLY=0
 EOF
 
 cat <<'EOF' > "${WORK_DIR}/pepper-wifi.conf.example"
@@ -416,19 +439,26 @@ cat <<'EOF' > "${WORK_DIR}/README_LENOVO_80TJ.txt"
 1. OPTIONAL WI-FI SETUP (in Windows Notepad right now!):
    - Rename "pepper-wifi.conf.example" -> "pepper-wifi.conf"
    - Enter your home Wi-Fi name and password.
-   - Edit "pepper-config.env" with your PepperAi Control Plane URL
-     and optional PEPPER_STAGE1_PROFILE=gui (or headless).
+   - Edit "pepper-config.env" with your PepperAi Control Plane URL.
 
-2. NON-DESTRUCTIVE BOOT (keeps Windows 10 100% untouched!):
-   - Power off the Lenovo IdeaPad 110 completely.
-   - Keep this USB stick plugged into the left-side USB port.
+2. FIRST-BOOT PERSISTENT USB INSTALL (Windows 10 untouched!):
+   - Use any 4GB+ USB stick for full persistent USB installation.
+   - On FIRST boot on the Lenovo 80TJ, PepperAi creates Partition 2
+     (PEPPERDATA, ext4) on the USB stick ONLY and decompresses the
+     compressed OS once (~25-45s).
+   - Every boot after that runs directly from the installed USB OS
+     in seconds with 0MB of RAM wasted and persistent ChatGPT/Gemini
+     logins!
+
+3. BOOTING THE LENOVO IDEAPAD 110 (80TJ):
+   - Power off the laptop completely and plug in this USB stick.
    - Press the recessed NOVO pinhole button (left side near power/HDMI).
    - First time only: BIOS Setup -> Security -> Secure Boot: Disabled
      -> Boot -> USB Boot: Enabled -> F10 Save.
    - Press NOVO button -> Boot Menu -> select this USB drive!
 
-3. RETURNING TO WINDOWS 10:
-   - Simply unplug this USB stick and turn the laptop on normally.
+4. RETURNING TO WINDOWS 10:
+   - Unplug this USB stick and turn the laptop on normally.
 ============================================================
 EOF
 
@@ -465,13 +495,13 @@ dd if="$FAT_IMG" of="$DISK_IMG" bs=1M seek=1 conv=notrunc status=none
 gzip -9 -c "$DISK_IMG" > "${OUT_DIR}/pepper-seed-80tj-x86_64.img.gz"
 
 # ----------------------------------------------------------------------------
-# 6b. Build Full Self-Contained USB Image (Stage 0 + Complete 292MB GUI SquashFS)
+# 6b. Build Full Self-Contained USB Image (Stage 0 + Tightly XZ-Compressed GUI OS)
 # ----------------------------------------------------------------------------
 if [ "$PEPPER_BUILD_GUI" = "1" ] && [ -s "${OUT_DIR}/stage1-gui.squashfs" ]; then
   echo "[6b/7] Building FULL self-contained USB image (pepper-full-80tj-x86_64.img.gz)..."
   STAGE1_GUI_KB="$(du -sk "${OUT_DIR}/stage1-gui.squashfs" | awk '{print $1}')"
-  FULL_PART_MB=$(( (KERNEL_KB + INITRD_KB + STAGE1_GUI_KB) / 1024 + 48 ))
-  [ "$FULL_PART_MB" -lt 360 ] && FULL_PART_MB=360
+  FULL_PART_MB=$(( (KERNEL_KB + INITRD_KB + STAGE1_GUI_KB) / 1024 + 40 ))
+  [ "$FULL_PART_MB" -lt 280 ] && FULL_PART_MB=280
   FULL_DISK_MB=$(( FULL_PART_MB + 4 ))
 
   FULL_FAT_IMG="${WORK_DIR}/esp-full.fat"

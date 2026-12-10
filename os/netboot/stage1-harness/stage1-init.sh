@@ -20,6 +20,9 @@ PEPPER_CONTROL_PLANE="http://10.0.2.2:4321"
 PEPPER_MODE="pepper-seed-wifi"
 PEPPER_SELFTEST="0"
 PEPPER_STAGE1_PROFILE=""
+PEPPER_ROOT_MODE="ram-tmpfs"
+PEPPER_BROWSER_PROFILE="/tmp/pepper-browser-profile"
+PEPPER_MODULES_DIR="/run/pepper/modules"
 
 if [ -f /run/pepper/runtime.env ]; then
   # shellcheck disable=SC1091
@@ -37,23 +40,28 @@ if [ -z "$PEPPER_STAGE1_PROFILE" ]; then
   fi
 fi
 
+mkdir -p "$PEPPER_MODULES_DIR" "$PEPPER_BROWSER_PROFILE"
+
 echo ""
 echo "=========================================================="
-echo "  PepperAi Stage 1 — AI Harness Running in RAM"
+echo "  PepperAi Stage 1 — AI Harness Ready"
 echo "  Control Plane: ${PEPPER_CONTROL_PLANE}"
 echo "  Boot Mode:     ${PEPPER_MODE}"
 echo "  Stage 1 Type:  ${PEPPER_STAGE1_PROFILE}"
+echo "  Storage Mode:  ${PEPPER_ROOT_MODE}"
 echo "=========================================================="
 
 export PEPPER_CONTROL_PLANE
 export PEPPER_DEVICE_ID="dev-lenovo-80tj-live"
-export PEPPER_MODULES_DIR="/run/pepper/modules"
+export PEPPER_MODULES_DIR
+export PEPPER_BROWSER_PROFILE
 export PEPPER_STAGE1_PROFILE
+export PEPPER_ROOT_MODE
 
 /usr/local/bin/pepper-harnessd \
   --control-plane "$PEPPER_CONTROL_PLANE" \
   --bind 0.0.0.0:4322 \
-  --modules-dir /run/pepper/modules &
+  --modules-dir "$PEPPER_MODULES_DIR" &
 HARNESS_PID=$!
 
 # Wait for local pepper-harnessd HTTP API to come online

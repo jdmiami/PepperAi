@@ -2,11 +2,13 @@
 # PepperAi Stage 0 — "Pepper Seed" Micro-Kernel Init (UEFI USB / Netboot Stub)
 # Target: Any x86_64 PC including Lenovo IdeaPad 110-15ACL (80TJ: A6-7310, 4GB RAM)
 # Flow:
-#   1. Mount proc/sys/dev/tmpfs (70% RAM) & enable 2GB zstd zram on <=4GB RAM systems
-#   2. Load storage, Wi-Fi (QCA9377/RTL8821AE/Intel), Ethernet, AMD/Intel GPU & gamepad drivers
-#   3. Read optional pepper-config.env & pepper-wifi.conf from PEPPERSEED FAT32 USB partition
+#   1. Mount proc/sys/dev/tmpfs & enable 2GB zstd zram on <=4GB RAM systems
+#   2. Load storage, ext4, Wi-Fi (QCA9377/RTL8821AE/Intel), Ethernet, AMD/Intel GPU & gamepad drivers
+#   3. Read pepper-config.env & pepper-wifi.conf from PEPPERFULL/PEPPERSEED FAT32 USB partition
 #   4. Bring up Ethernet or Wi-Fi -> probe Control Plane online
-#   5. Stream Stage 1 GUI Kiosk (or headless fallback) squashfs into tmpfs RAM -> verify SHA-256 -> switch_root!
+#   5. On >=2GB USB sticks: auto-create Partition 2 (PEPPERDATA, ext4) once & decompress stage1-gui.squashfs
+#      directly onto the USB stick so future boots are instant with 0MB RAM spent holding the OS image!
+#      (Falls back cleanly to direct USB squashfs or RAM tmpfs when USB is tiny or PEPPER_RAM_ONLY=1.)
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -14,14 +16,20 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 hostname pepperai-thin 2>/dev/null || true
-mkdir -p /run/pepper /mnt/seed /mnt/stage1 /mnt/newroot /etc
-# Size tmpfs at 70% RAM so stage1-gui.squashfs fits comfortably in RAM alongside 2GB zram without touching HDD
+mkdir -p /run/pepper /mnt/seed /mnt/usbdata /mnt/stage1 /mnt/newroot /etc
+# Size tmpfs at 70% RAM as fallback buffer when running purely in RAM
 mount -t tmpfs -o size=70% tmpfs /run/pepper
 
 PEPPER_CONTROL_PLANE="http://10.0.2.2:4321"
 PEPPER_MODE="pepper-seed-wifi"
 PEPPER_SELFTEST="0"
 PEPPER_STAGE1_PROFILE="gui"
+PEPPER_RAM_ONLY="0"
+PEPPER_BOOT_PART=""
+PEPPER_ROOT_MODE="ram-tmpfs"
+USB_INSTALLED_ROOT=""
+USB_DIRECT_SQFS=""
+USB_GUI_SHA=""
 
 # shellcheck disable=SC2013
 for arg in $(cat /proc/cmdline); do
@@ -29,6 +37,7 @@ for arg in $(cat /proc/cmdline); do
     pepper.control_plane=*) PEPPER_CONTROL_PLANE="${arg#pepper.control_plane=}" ;;
     pepper.mode=*) PEPPER_MODE="${arg#pepper.mode=}" ;;
     pepper.stage1_profile=*) PEPPER_STAGE1_PROFILE="${arg#pepper.stage1_profile=}" ;;
+    pepper.ram_only=1) PEPPER_RAM_ONLY="1" ;;
     pepper.selftest=1) PEPPER_SELFTEST="1" ;;
   esac
 done
@@ -36,12 +45,12 @@ done
 echo ""
 echo "=========================================================="
 echo "  PepperAi Seed — Stage 0 Online Thin-Client Boot"
-echo "  Zero Local OS Bloat • 100% RAM-Resident Boot"
+echo "  Persistent USB OS + RAM Fallback • Internal HDD Untouched"
 echo "=========================================================="
 
-# 1. Load essential kernel modules (af_packet for DHCP, WireGuard/TUN, USB, filesystems, zram, Lenovo 80TJ Wi-Fi/LAN/GPU)
+# 1. Load essential kernel modules (af_packet for DHCP, ext4 for USB PEPPERDATA, WireGuard/TUN, USB, zram, Lenovo 80TJ Wi-Fi/LAN/GPU)
 for mod in \
-  af_packet zram loop squashfs overlay vfat nls_cp437 nls_iso8859-1 \
+  af_packet zram loop squashfs overlay ext4 vfat nls_cp437 nls_iso8859-1 \
   tun udp_tunnel ip6_udp_tunnel wireguard \
   xhci-pci ehci-pci usb-storage uas sd_mod virtio_blk virtio_pci \
   virtio_net r8169 e1000 e1000e \
@@ -69,10 +78,16 @@ if [ "$MEM_KB" -le 4500000 ] && [ -e /sys/block/zram0/disksize ]; then
   echo "[PepperSeed] Enabled 2GB zstd zram for 4GB RAM profile (internal HDD stays untouched)"
 fi
 
-# 3. Read optional user-editable config (and optional baked Stage 1 GUI image) from FAT32 USB partition
+# 3. Read user-editable config & check for baked compressed Stage 1 GUI image on USB Partition 1
+KEEP_SEED_MOUNTED=0
 for dev in /dev/sd*1 /dev/vd*1 /dev/nvme*p1 /dev/mmcblk*p1 /dev/sda /dev/vda; do
   [ -b "$dev" ] || continue
   if mount -t vfat -o ro "$dev" /mnt/seed 2>/dev/null; then
+    if [ ! -f /mnt/seed/pepper-config.env ] && [ ! -f /mnt/seed/boot/grub/pepper-menu.cfg ]; then
+      umount /mnt/seed 2>/dev/null || true
+      continue
+    fi
+    PEPPER_BOOT_PART="$dev"
     if [ -f /mnt/seed/pepper-config.env ]; then
       echo "[PepperSeed] Loaded pepper-config.env from $dev"
       cp /mnt/seed/pepper-config.env /run/pepper/pepper-config.env
@@ -83,24 +98,36 @@ for dev in /dev/sd*1 /dev/vd*1 /dev/nvme*p1 /dev/mmcblk*p1 /dev/sda /dev/vda; do
       cp /mnt/seed/pepper-wifi.conf /run/pepper/pepper-wifi.conf
       echo "[PepperSeed] Found pre-configured Wi-Fi credentials on $dev"
     fi
+
     if [ -f /mnt/seed/boot/pepper/stage1-gui.squashfs ] && [ "$PEPPER_SELFTEST" != "1" ] && [ "$PEPPER_STAGE1_PROFILE" = "gui" ]; then
-      echo "[PepperSeed] Copying full Graphical Stage 1 OS from $dev into RAM..."
-      if cp /mnt/seed/boot/pepper/stage1-gui.squashfs /run/pepper/local-stage1-gui.squashfs; then
-        [ -f /mnt/seed/boot/pepper/stage1-gui.sha256 ] && \
-          cp /mnt/seed/boot/pepper/stage1-gui.sha256 /run/pepper/local-stage1-gui.sha256
-        EXPECTED_GUI_SHA="$(awk '{print $1}' /run/pepper/local-stage1-gui.sha256 2>/dev/null || true)"
-        ACTUAL_GUI_SHA="$(sha256sum /run/pepper/local-stage1-gui.squashfs | awk '{print $1}')"
-        if [ -n "$EXPECTED_GUI_SHA" ] && [ "$ACTUAL_GUI_SHA" != "$EXPECTED_GUI_SHA" ]; then
-          echo "[PepperSeed] WARNING: USB stage1-gui.squashfs checksum mismatch; falling back to network stream."
-          rm -f /run/pepper/local-stage1-gui.squashfs /run/pepper/local-stage1-gui.sha256
+      USB_GUI_SHA="$(awk '{print $1}' /mnt/seed/boot/pepper/stage1-gui.sha256 2>/dev/null || true)"
+      if [ "$PEPPER_RAM_ONLY" != "1" ] && [ -x /usr/local/bin/usb-install.sh ]; then
+        if /usr/local/bin/usb-install.sh "$PEPPER_BOOT_PART" /mnt/seed/boot/pepper/stage1-gui.squashfs "$USB_GUI_SHA"; then
+          USB_INSTALLED_ROOT="/mnt/usbdata/rootfs"
+          PEPPER_ROOT_MODE="usb-installed"
         else
-          echo "[PepperSeed] Full Stage 1 GUI OS staged in RAM (sha256: ${ACTUAL_GUI_SHA})"
+          # Fallback: mount squashfs directly from USB partition (0MB copied into RAM)
+          USB_DIRECT_SQFS="/mnt/seed/boot/pepper/stage1-gui.squashfs"
+          PEPPER_ROOT_MODE="usb-squashfs"
+          KEEP_SEED_MOUNTED=1
         fi
       else
-        rm -f /run/pepper/local-stage1-gui.squashfs /run/pepper/local-stage1-gui.sha256
+        echo "[PepperSeed] PEPPER_RAM_ONLY=1 — staging compressed Stage 1 GUI image into RAM..."
+        if cp /mnt/seed/boot/pepper/stage1-gui.squashfs /run/pepper/local-stage1-gui.squashfs; then
+          [ -f /mnt/seed/boot/pepper/stage1-gui.sha256 ] && \
+            cp /mnt/seed/boot/pepper/stage1-gui.sha256 /run/pepper/local-stage1-gui.sha256
+        fi
+      fi
+    elif [ "$PEPPER_SELFTEST" != "1" ] && [ "$PEPPER_RAM_ONLY" != "1" ] && [ "$PEPPER_STAGE1_PROFILE" = "gui" ] && [ -x /usr/local/bin/usb-install.sh ]; then
+      if /usr/local/bin/usb-install.sh --attach-existing "$PEPPER_BOOT_PART"; then
+        USB_INSTALLED_ROOT="/mnt/usbdata/rootfs"
+        PEPPER_ROOT_MODE="usb-installed"
       fi
     fi
-    umount /mnt/seed 2>/dev/null || true
+
+    if [ "$KEEP_SEED_MOUNTED" -eq 0 ]; then
+      umount /mnt/seed 2>/dev/null || true
+    fi
     break
   fi
 done
@@ -108,10 +135,14 @@ done
 # Force fast headless Stage 1 image during automated QEMU/CI selftest
 if [ "$PEPPER_SELFTEST" = "1" ]; then
   PEPPER_STAGE1_PROFILE="headless"
+  USB_INSTALLED_ROOT=""
+  USB_DIRECT_SQFS=""
+  PEPPER_ROOT_MODE="ram-tmpfs"
 fi
 
-echo "[PepperSeed] Control Plane: ${PEPPER_CONTROL_PLANE}"
+echo "[PepperSeed] Control Plane:   ${PEPPER_CONTROL_PLANE}"
 echo "[PepperSeed] Stage 1 Profile: ${PEPPER_STAGE1_PROFILE}"
+echo "[PepperSeed] Storage Mode:    ${PEPPER_ROOT_MODE}"
 
 # 4. Bring up Ethernet first; fall back to Wi-Fi joiner if no wired link
 ip link set lo up 2>/dev/null || true
@@ -148,18 +179,29 @@ until curl -fsSL --connect-timeout 4 "$MANIFEST_URL" -o /run/pepper/boot-manifes
   sleep 2
 done
 
-# 6. Stream Stage 1 squashfs (GUI first when PEPPER_STAGE1_PROFILE=gui, graceful fallback to headless) + SHA-256 verify
+# 6. If Stage 1 wasn't already installed/mounted from USB, hydrate over network (and optionally install onto USB PEPPERDATA!)
 STAGE1_SQFS="/run/pepper/stage1.squashfs"
-export PEPPER_SELFTEST PEPPER_STAGE1_PROFILE
-if ! PEPPER_BOOT_MANIFEST=/run/pepper/boot-manifest.json \
-  /usr/local/bin/pepper-hydrate.sh --stage1 "$PEPPER_CONTROL_PLANE" "$STAGE1_SQFS" "$PEPPER_STAGE1_PROFILE"; then
-  echo "[PepperSeed] ERROR: Failed to hydrate or verify Stage 1 squashfs!"
-  [ "$PEPPER_SELFTEST" = "1" ] && poweroff -f
-  exec /bin/sh
-fi
+if [ -z "$USB_INSTALLED_ROOT" ] && [ -z "$USB_DIRECT_SQFS" ]; then
+  export PEPPER_SELFTEST PEPPER_STAGE1_PROFILE
+  if ! PEPPER_BOOT_MANIFEST=/run/pepper/boot-manifest.json \
+    /usr/local/bin/pepper-hydrate.sh --stage1 "$PEPPER_CONTROL_PLANE" "$STAGE1_SQFS" "$PEPPER_STAGE1_PROFILE"; then
+    echo "[PepperSeed] ERROR: Failed to hydrate or verify Stage 1 squashfs!"
+    [ "$PEPPER_SELFTEST" = "1" ] && poweroff -f
+    exec /bin/sh
+  fi
 
-if [ -f /run/pepper/stage1.resolved-profile ]; then
-  PEPPER_STAGE1_PROFILE="$(cat /run/pepper/stage1.resolved-profile 2>/dev/null || echo "$PEPPER_STAGE1_PROFILE")"
+  if [ -f /run/pepper/stage1.resolved-profile ]; then
+    PEPPER_STAGE1_PROFILE="$(cat /run/pepper/stage1.resolved-profile 2>/dev/null || echo "$PEPPER_STAGE1_PROFILE")"
+  fi
+
+  # Even when booting the tiny 40MB pepper-seed USB, decompress & install downloaded GUI OS once onto USB PEPPERDATA!
+  if [ "$PEPPER_SELFTEST" != "1" ] && [ "$PEPPER_RAM_ONLY" != "1" ] && [ -n "$PEPPER_BOOT_PART" ] && [ "$PEPPER_STAGE1_PROFILE" = "gui" ] && [ -x /usr/local/bin/usb-install.sh ]; then
+    if /usr/local/bin/usb-install.sh "$PEPPER_BOOT_PART" "$STAGE1_SQFS"; then
+      USB_INSTALLED_ROOT="/mnt/usbdata/rootfs"
+      PEPPER_ROOT_MODE="usb-installed"
+      rm -f "$STAGE1_SQFS"
+    fi
+  fi
 fi
 
 # Persist resolved runtime config for Stage 1 after switch_root
@@ -168,14 +210,29 @@ fi
   echo "PEPPER_MODE='${PEPPER_MODE}'"
   echo "PEPPER_SELFTEST='${PEPPER_SELFTEST}'"
   echo "PEPPER_STAGE1_PROFILE='${PEPPER_STAGE1_PROFILE}'"
+  echo "PEPPER_ROOT_MODE='${PEPPER_ROOT_MODE}'"
+  if [ "$PEPPER_ROOT_MODE" = "usb-installed" ]; then
+    echo "PEPPER_BROWSER_PROFILE='/var/lib/pepper/browser-profile'"
+    echo "PEPPER_MODULES_DIR='/var/lib/pepper/modules'"
+  else
+    echo "PEPPER_BROWSER_PROFILE='/tmp/pepper-browser-profile'"
+    echo "PEPPER_MODULES_DIR='/run/pepper/modules'"
+  fi
 } > /run/pepper/runtime.env
 
-# 7. Mount Stage 1 squashfs + writable tmpfs overlay and switch_root straight into Stage 1!
-mkdir -p /run/pepper/upper /run/pepper/work /run/pepper/modules
-mount -t squashfs -o loop,ro "$STAGE1_SQFS" /mnt/stage1
-mount -t overlay overlay \
-  -o lowerdir=/mnt/stage1,upperdir=/run/pepper/upper,workdir=/run/pepper/work \
-  /mnt/newroot
+# 7. Mount Stage 1 root (installed USB ext4 rootfs OR squashfs + overlayfs) and switch_root straight into Stage 1!
+mkdir -p /run/pepper/modules
+if [ -n "$USB_INSTALLED_ROOT" ]; then
+  mount --bind "$USB_INSTALLED_ROOT" /mnt/newroot
+else
+  MOUNT_SQFS="$STAGE1_SQFS"
+  [ -n "$USB_DIRECT_SQFS" ] && MOUNT_SQFS="$USB_DIRECT_SQFS"
+  mkdir -p /run/pepper/upper /run/pepper/work
+  mount -t squashfs -o loop,ro "$MOUNT_SQFS" /mnt/stage1
+  mount -t overlay overlay \
+    -o lowerdir=/mnt/stage1,upperdir=/run/pepper/upper,workdir=/run/pepper/work \
+    /mnt/newroot
+fi
 
 mkdir -p /mnt/newroot/run/pepper /mnt/newroot/proc /mnt/newroot/sys /mnt/newroot/dev
 if [ -d /lib/modules ] && [ ! -d /mnt/newroot/lib/modules ]; then
@@ -184,5 +241,5 @@ if [ -d /lib/modules ] && [ ! -d /mnt/newroot/lib/modules ]; then
 fi
 mount --move /run/pepper /mnt/newroot/run/pepper
 
-echo "[PepperSeed] Switching root into Stage 1 Pepper AI Harness (${PEPPER_STAGE1_PROFILE})..."
+echo "[PepperSeed] Switching root into Stage 1 Pepper AI Harness (${PEPPER_STAGE1_PROFILE} • ${PEPPER_ROOT_MODE})..."
 exec switch_root /mnt/newroot /sbin/init

@@ -189,9 +189,14 @@ fn is_running_as_root() -> bool {
 }
 
 pub fn build_chromium_popup_args(valid_url: &str, running_as_root: bool) -> Vec<String> {
+    let profile_dir = env::var("PEPPER_BROWSER_PROFILE")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty() && v.starts_with('/'))
+        .unwrap_or_else(|| "/tmp/pepper-browser-profile".to_string());
     let mut args = vec![
         format!("--app={}", valid_url),
-        "--user-data-dir=/tmp/pepper-browser-profile".to_string(),
+        format!("--user-data-dir={}", profile_dir),
         "--window-size=980,720".to_string(),
         "--ozone-platform=wayland".to_string(),
         "--no-first-run".to_string(),
