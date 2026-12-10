@@ -6,18 +6,23 @@ import cors from 'cors';
 import {
   AI_PROVIDER_LIST,
   AI_PROVIDER_META,
+  BRANDING_THEME_PRESETS,
+  CLOUD_PROVIDER_META,
   CURATED_STORE_APPS,
   THIN_CLIENT_MODULES,
   detectProviderFromApiKey,
   evaluateLaunchPolicy,
   findCatalogItem,
+  isCloudProviderId,
   maskApiKey,
   type AiProviderId,
   type BootManifest,
+  type CloudProviderUpdateRequest,
+  type KidProfileUpdateRequest,
   type PinSymbol,
   type VaultEntryKind
 } from '@pepperai/shared';
-import { HouseholdStore, isAiProviderId } from './store.js';
+import { HouseholdStore, isAiProviderId, type BrandingUpdateInput } from './store.js';
 import { SecretsStore } from './secrets.js';
 import { VmBroker } from './providers/broker.js';
 import { PepperAiEngine } from './ai/pepper-engine.js';
@@ -125,13 +130,13 @@ export function createControlPlaneApp(options?: {
     const guiMeta = guiFile ? fileSha256AndMb(guiFile) : null;
 
     return {
-      version: '0.2.0',
+      version: '0.3.0',
       channel: 'stable',
       generatedAt: new Date().toISOString(),
       controlPlaneUrl: requestBase,
       stage0: {
         ipxeVersion: '1.21.1-pepper',
-        pepperSeedVersion: '0.2.0-alpine-80tj-wifi',
+        pepperSeedVersion: '0.3.0-alpine-80tj-wifi',
         ipxeScriptUrl: `${requestBase}${routePrefix}/pepper.ipxe`
       },
       stage1: {
@@ -159,7 +164,7 @@ export function createControlPlaneApp(options?: {
     res.json({
       status: 'online',
       service: 'pepperai-control-plane',
-      version: '0.2.0',
+      version: '0.3.0',
       timestamp: new Date().toISOString()
     });
   });
@@ -178,6 +183,10 @@ export function createControlPlaneApp(options?: {
 
     res.json({
       household: safeHousehold,
+      branding: household.branding,
+      brandingThemePresets: BRANDING_THEME_PRESETS,
+      cloudProviders: household.cloudProviders,
+      cloudProvidersMeta: CLOUD_PROVIDER_META,
       catalog: allCatalog.map((item) => ({
         ...item,
         policy: profile
@@ -279,6 +288,7 @@ export function createControlPlaneApp(options?: {
     res.json({
       online: true,
       device,
+      branding: household.branding,
       household: {
         id: household.id,
         name: household.name,
@@ -286,7 +296,8 @@ export function createControlPlaneApp(options?: {
         monthlyBudgetCapUsd: household.monthlyBudgetCapUsd,
         monthlySpendUsd: household.monthlySpendUsd,
         activeAiProvider: household.aiProviders.activeProvider,
-        vaultConfigured: household.vaultConfigured
+        vaultConfigured: household.vaultConfigured,
+        branding: household.branding
       },
       activeProviderMeta: AI_PROVIDER_META[household.aiProviders.activeProvider],
       // Safe public roster for straight-to-login avatar tiles (PINs omitted!)
@@ -484,6 +495,15 @@ export function createControlPlaneApp(options?: {
       vmPublicKey: tunnel.vmPublicKey,
       clientConfig: tunnel.clientConfig
     });
+  });
+
+  app.get('/api/v1/sessions/:sessionId/launch-payload', (req, res) => {
+    const payload = broker.buildLaunchPayload(req.params.sessionId);
+    if (!payload) {
+      res.status(404).json({ error: 'Session not found' });
+      return;
+    }
+    res.json(payload);
   });
 
   app.post('/api/v1/sessions/:sessionId/terminate', async (req, res) => {
@@ -891,7 +911,7 @@ export function createControlPlaneApp(options?: {
   });
 
   // =========================================================================
-  // 7. Cloud Providers & Parent Companion Dashboard API
+  // 7. Cloud Providers, Homelab Streaming & Parent Companion Dashboard API
   // =========================================================================
   app.get('/api/v1/providers', async (_req, res) => {
     const gpuCatalog = await broker.gpuai.listGpuTypes();
@@ -902,12 +922,132 @@ export function createControlPlaneApp(options?: {
     });
   });
 
+  app.get('/api/v1/cloud/providers', async (_req, res) => {
+    const state = store.getCloudProvidersState();
+    const gpuAiCatalog = await broker.gpuai.listGpuTypes();
+    res.json({
+      state,
+      providers: CLOUD_PROVIDER_META,
+      gpuAiCatalog
+    });
+  });
+
+  app.put('/api/v1/cloud/providers/:providerId', (req, res) => {
+    const providerId = req.params.providerId;
+    if (!isCloudProviderId(providerId)) {
+      res.status(400).json({ error: `Unknown cloud provider "${providerId}"` });
+      return;
+    }
+
+    const body = (req.body || {}) as CloudProviderUpdateRequest;
+
+    if (typeof body.endpoint === 'string' && body.endpoint.trim()) {
+      const cleanEndpoint = body.endpoint.trim();
+      if (providerId === 'homelab') {
+        if (/\s|[\x00-\x1f\x7f]/.test(cleanEndpoint) || /^(?:javascript|data|file|vbscript):/i.test(cleanEndpoint)) {
+          res.status(400).json({ error: 'Invalid Homelab Sunshine host or IP address' });
+          return;
+        }
+      } else {
+        try {
+          const parsed = new URL(cleanEndpoint);
+          if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+            res.status(400).json({ error: 'Provider endpoint must use https:// or http://' });
+            return;
+          }
+        } catch {
+          res.status(400).json({ error: 'Invalid provider endpoint URL format' });
+          return;
+        }
+      }
+    }
+
+    if (typeof body.webrtcUrl === 'string' && body.webrtcUrl.trim()) {
+      try {
+        const parsed = new URL(body.webrtcUrl.trim());
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+          res.status(400).json({ error: 'webrtcUrl must use https:// or http://' });
+          return;
+        }
+      } catch {
+        res.status(400).json({ error: 'Invalid webrtcUrl format' });
+        return;
+      }
+    }
+
+    if (
+      body.maxPricePerHourUsd !== undefined &&
+      (typeof body.maxPricePerHourUsd !== 'number' ||
+        !Number.isFinite(body.maxPricePerHourUsd) ||
+        body.maxPricePerHourUsd < 0)
+    ) {
+      res.status(400).json({ error: 'maxPricePerHourUsd must be a non-negative number' });
+      return;
+    }
+
+    const state = store.updateCloudProvider(providerId, {
+      enabled: body.enabled,
+      liveMode: body.liveMode,
+      credential: body.credential,
+      clearCredential: body.clearCredential,
+      endpoint: body.endpoint,
+      webrtcUrl: body.webrtcUrl,
+      appName: body.appName,
+      region: body.region,
+      gpuType: body.gpuType,
+      maxPricePerHourUsd: body.maxPricePerHourUsd
+    });
+
+    res.json({
+      state,
+      provider: state.providers[providerId]
+    });
+  });
+
+  const handleUpdateCloudSettings = (req: Request, res: Response) => {
+    const { preferHomelabFirst, autoTerminateMinutes } = (req.body || {}) as {
+      preferHomelabFirst?: boolean;
+      autoTerminateMinutes?: number;
+    };
+    const state = store.updateCloudGlobalSettings({
+      preferHomelabFirst,
+      autoTerminateMinutes
+    });
+    res.json({
+      state,
+      preferHomelabFirst: state.preferHomelabFirst,
+      autoTerminateMinutes: state.autoTerminateMinutes
+    });
+  };
+
+  app.put('/api/v1/cloud/settings', handleUpdateCloudSettings);
+  app.patch('/api/v1/cloud/settings', handleUpdateCloudSettings);
+
+  app.post('/api/v1/cloud/providers/:providerId/test', async (req, res) => {
+    const providerId = req.params.providerId;
+    if (!isCloudProviderId(providerId)) {
+      res.status(400).json({ error: `Unknown cloud provider "${providerId}"` });
+      return;
+    }
+    const result = await broker.testCloudProvider(providerId);
+    const state = store.getCloudProvidersState();
+    res.json({
+      ...result,
+      provider: state.providers[providerId],
+      state
+    });
+  });
+
   app.get('/api/v1/parent/overview', async (_req, res) => {
     const household = store.getState();
     const gpuCatalog = await broker.gpuai.listGpuTypes();
     const activeProvider = household.aiProviders.activeProvider;
     res.json({
       household,
+      branding: household.branding,
+      brandingThemePresets: BRANDING_THEME_PRESETS,
+      cloudProviders: household.cloudProviders,
+      cloudProvidersMeta: CLOUD_PROVIDER_META,
       liveCloudProvisioning: store.liveCloudProvisioning,
       providers: broker.getProviderSummaries(),
       gpuAiCatalog: gpuCatalog,
@@ -915,6 +1055,25 @@ export function createControlPlaneApp(options?: {
       storeCatalog: CURATED_STORE_APPS,
       activeProviderMeta: AI_PROVIDER_META[activeProvider],
       aiProvidersList: AI_PROVIDER_LIST
+    });
+  });
+
+  // =========================================================================
+  // 8. Household Branding & Full Kid Profile Management (v0.3)
+  // =========================================================================
+  app.get('/api/v1/parent/branding', (_req, res) => {
+    res.json({
+      ...store.getBranding(),
+      presets: BRANDING_THEME_PRESETS
+    });
+  });
+
+  app.put('/api/v1/parent/branding', (req, res) => {
+    const body = (req.body || {}) as BrandingUpdateInput;
+    const updated = store.updateBranding(body);
+    res.json({
+      ...updated,
+      presets: BRANDING_THEME_PRESETS
     });
   });
 
@@ -982,31 +1141,85 @@ export function createControlPlaneApp(options?: {
   });
 
   app.post('/api/v1/parent/profiles', (req, res) => {
-    const { name, age, ageTier, avatarEmoji, avatarColor, pin, dailyLimitMinutes, bedtimeHour } = req.body || {};
+    const {
+      name,
+      age,
+      ageTier,
+      avatarEmoji,
+      avatarColor,
+      pin,
+      pinSymbols,
+      dailyLimitMinutes,
+      bedtimeHour,
+      allowedTiers,
+      schedule,
+      pinnedAppIds,
+      favoriteCategories,
+      favoriteTheme
+    } = req.body || {};
     if (typeof name !== 'string' || !name.trim()) {
       res.status(400).json({ error: 'Profile name is required' });
       return;
     }
+    const rawPin = Array.isArray(pin) ? pin : Array.isArray(pinSymbols) ? pinSymbols : undefined;
     const profile = store.addProfile({
       name,
       age: Number(age || 9),
       ageTier: ageTier === 'explorer' || ageTier === 'builder' || ageTier === 'teen' ? ageTier : 'builder',
       avatarEmoji: typeof avatarEmoji === 'string' ? avatarEmoji : '🚀',
       avatarColor: typeof avatarColor === 'string' ? avatarColor : '#0E8F90',
-      pin: Array.isArray(pin) ? (pin as PinSymbol[]) : ['triangle', 'circle', 'square', 'star'],
+      pin: rawPin ? (rawPin as PinSymbol[]) : ['triangle', 'circle', 'square', 'star'],
       dailyLimitMinutes: typeof dailyLimitMinutes === 'number' ? dailyLimitMinutes : undefined,
-      bedtimeHour: typeof bedtimeHour === 'number' ? bedtimeHour : undefined
+      bedtimeHour: typeof bedtimeHour === 'number' ? bedtimeHour : undefined,
+      allowedTiers: Array.isArray(allowedTiers) ? allowedTiers : undefined,
+      schedule: schedule && typeof schedule === 'object' ? schedule : undefined,
+      pinnedAppIds: Array.isArray(pinnedAppIds) ? pinnedAppIds : undefined,
+      favoriteCategories: Array.isArray(favoriteCategories) ? favoriteCategories : undefined,
+      favoriteTheme: typeof favoriteTheme === 'string' ? favoriteTheme : undefined
     });
-    res.status(201).json({ profile });
+    res.status(201).json({
+      profile,
+      profiles: store.getState().profiles
+    });
   });
 
-  app.patch('/api/v1/parent/profiles/:kidId', (req, res) => {
-    const updated = store.updateProfileLimits(req.params.kidId, req.body || {});
+  app.put('/api/v1/parent/profiles/:kidId', (req, res) => {
+    const body = (req.body || {}) as KidProfileUpdateRequest;
+    const updated = store.updateProfile(req.params.kidId, body);
     if (!updated) {
       res.status(404).json({ error: 'Profile not found' });
       return;
     }
-    res.json({ profile: updated });
+    res.json({
+      profile: updated,
+      profiles: store.getState().profiles
+    });
+  });
+
+  app.patch('/api/v1/parent/profiles/:kidId', (req, res) => {
+    const updated = store.updateProfile(req.params.kidId, (req.body || {}) as KidProfileUpdateRequest);
+    if (!updated) {
+      res.status(404).json({ error: 'Profile not found' });
+      return;
+    }
+    res.json({
+      profile: updated,
+      profiles: store.getState().profiles
+    });
+  });
+
+  app.delete('/api/v1/parent/profiles/:kidId', (req, res) => {
+    const result = store.deleteProfile(req.params.kidId);
+    if (!result.deleted) {
+      res.status(result.status || 400).json({ error: result.error || 'Could not delete profile' });
+      return;
+    }
+    res.json({
+      deleted: true,
+      removed: true,
+      kidId: req.params.kidId,
+      profiles: store.getState().profiles
+    });
   });
 
   app.post('/api/v1/parent/pairing-code', (_req, res) => {

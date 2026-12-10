@@ -4,7 +4,10 @@ import {
   getModulesByIds,
   type ActiveSession,
   type CatalogItem,
+  type CloudProviderId,
+  type CloudProviderTestResult,
   type CloudSaveManifest,
+  type HarnessStreamLaunchPayload,
   type HydrationStep,
   type KidProfile,
   type ProviderConfigSummary,
@@ -99,19 +102,52 @@ export function buildInstallEnv(recipe?: CatalogItem['installRecipe']): Record<s
   return env;
 }
 
+const MOONLIGHT_DISALLOWED_TITLE_CHARS = /[;|$`()<>\\"'{}[\]!*?~\x00-\x1f\x7f]/g;
+
+/**
+ * Sanitizes a catalog app title so it always satisfies `pepper-harnessd`'s strict
+ * `validate_app_title` allowlist (no shell metacharacters, no control chars,
+ * no leading `-`, max 128 chars).
+ */
+export function sanitizeMoonlightAppTitle(raw: string): string {
+  const cleaned = raw
+    .replace(/&/g, ' and ')
+    .replace(MOONLIGHT_DISALLOWED_TITLE_CHARS, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^-+/, '')
+    .trim()
+    .slice(0, 128)
+    .trim();
+  return cleaned || 'Desktop';
+}
+
 export class VmBroker extends EventEmitter {
   public readonly gpuai: GpuAiProvider;
-  public readonly windowsGpu = new WindowsGpuProvider();
-  public readonly linuxCpu = new LinuxCpuProvider();
-  public readonly homelab = new HomelabProvider();
+  public readonly windowsGpu: WindowsGpuProvider;
+  public readonly linuxCpu: LinuxCpuProvider;
+  public readonly homelab: HomelabProvider;
   private readonly timers = new Map<string, NodeJS.Timeout[]>();
   private readonly wireguardTunnels = new Map<string, SessionWireGuardTunnel>();
+  private readonly sessionPins = new Map<string, string>();
 
   constructor(private readonly store: HouseholdStore) {
     super();
     this.gpuai = new GpuAiProvider(
       process.env.GPUAI_API_BASE || 'https://api.gpu.ai/v1',
-      () => this.store.secrets.getProviderKey('gpuai')
+      () => this.store.secrets.getCloudCredential('gpuai'),
+      () => this.store.getCloudProvidersState().providers.gpuai
+    );
+    this.linuxCpu = new LinuxCpuProvider(
+      () => this.store.secrets.getCloudCredential('fly'),
+      () => this.store.getCloudProvidersState().providers.fly
+    );
+    this.homelab = new HomelabProvider(
+      () => this.store.getCloudProvidersState().providers.homelab
+    );
+    this.windowsGpu = new WindowsGpuProvider(
+      () => this.store.secrets.getCloudCredential('windows-gpu'),
+      () => this.store.getCloudProvidersState().providers['windows-gpu']
     );
   }
 
@@ -128,10 +164,37 @@ export class VmBroker extends EventEmitter {
     ];
   }
 
+  async testCloudProvider(providerId: CloudProviderId): Promise<CloudProviderTestResult> {
+    let result: CloudProviderTestResult;
+    switch (providerId) {
+      case 'gpuai':
+        result = await this.gpuai.testConnection();
+        break;
+      case 'fly':
+        result = await this.linuxCpu.testConnection();
+        break;
+      case 'homelab':
+        result = await this.homelab.testConnection();
+        break;
+      case 'windows-gpu':
+        result = await this.windowsGpu.testConnection();
+        break;
+    }
+    this.store.recordCloudProviderTest(providerId, result);
+    return result;
+  }
+
   private selectAdapter(app: CatalogItem): VmProviderAdapter {
+    if (app.computeTier === 'tier0-local') {
+      return this.homelab;
+    }
+
+    const cloudState = this.store.getCloudProvidersState();
+    if (cloudState.preferHomelabFirst && this.homelab.isLiveHostReady()) {
+      return this.homelab;
+    }
+
     switch (app.computeTier) {
-      case 'tier0-local':
-        return this.homelab;
       case 'tier1-linux-cpu':
         return this.linuxCpu;
       case 'tier2-linux-gpu':
@@ -141,10 +204,60 @@ export class VmBroker extends EventEmitter {
     }
   }
 
+  buildLaunchPayload(sessionId: string): HarnessStreamLaunchPayload | null {
+    const session = this.store.getSession(sessionId);
+    if (!session) return null;
+
+    const wgTunnel = this.wireguardTunnels.get(sessionId);
+    const wgConfigB64 =
+      wgTunnel?.clientConfigBase64 || session.streamEndpoint?.wireguardConfigB64;
+
+    const host =
+      session.streamEndpoint?.host ||
+      (wgTunnel ? wgTunnel.vmAddress.split('/')[0] : undefined) ||
+      '127.0.0.1';
+    const port =
+      session.streamEndpoint?.port ??
+      (session.streamProtocol === 'moonlight-wireguard' ? 47989 : 443);
+
+    let sunshinePin: string | undefined;
+    if (session.providerId === 'homelab') {
+      sunshinePin =
+        this.store.secrets.getCloudCredential('homelab') || this.sessionPins.get(sessionId);
+    } else if (session.streamProtocol === 'moonlight-wireguard') {
+      sunshinePin = session.streamEndpoint?.sunshinePin || this.sessionPins.get(sessionId);
+    }
+
+    const rawUrl = session.webAppUrl || session.streamEndpoint?.url;
+    const liveStreamUrl =
+      session.webAppUrl ||
+      (session.streamEndpoint?.mode === 'live' && rawUrl && /^https?:\/\//i.test(rawUrl)
+        ? rawUrl
+        : undefined);
+
+    return {
+      sessionId: session.id,
+      protocol: session.streamProtocol,
+      host,
+      port,
+      appTitle: sanitizeMoonlightAppTitle(session.appTitle),
+      ...(sunshinePin ? { sunshinePin } : {}),
+      ...(wgConfigB64 ? { wgConfigB64 } : {}),
+      codec: 'h264',
+      fps: 60,
+      resolution: '1280x720',
+      bitrateKbps: 12000,
+      hwaccel: 'vaapi',
+      ...(liveStreamUrl ? { liveStreamUrl } : {})
+    };
+  }
+
   async startSession(profile: KidProfile, app: CatalogItem): Promise<ActiveSession> {
     const household = this.store.getState();
     const sessionId = `sess-${crypto.randomBytes(4).toString('hex')}`;
-    const wgTunnel =
+    const adapter = this.selectAdapter(app);
+
+    let wgTunnel =
       app.streamProtocol === 'moonlight-wireguard'
         ? createSessionWireGuardTunnel(sessionId)
         : undefined;
@@ -165,6 +278,28 @@ export class VmBroker extends EventEmitter {
     };
 
     const installEnv = buildInstallEnv(app.installRecipe);
+    const provisioned = await adapter.provision({
+      sessionId,
+      householdId: household.id,
+      kidId: profile.id,
+      app,
+      saveManifest,
+      liveProvisioningEnabled: this.store.liveCloudProvisioning,
+      maxPricePerHourUsd: Math.max(0.5, household.monthlyBudgetCapUsd - household.monthlySpendUsd),
+      autoTerminateMinutes: household.cloudProviders.autoTerminateMinutes,
+      wireguardConfigB64: wgTunnel?.vmConfigBase64,
+      installEnv: Object.keys(installEnv).length > 0 ? installEnv : undefined
+    });
+
+    if (provisioned.streamProtocol === 'moonlight-wireguard' && !wgTunnel) {
+      wgTunnel = createSessionWireGuardTunnel(sessionId);
+      this.wireguardTunnels.set(sessionId, wgTunnel);
+    }
+    if (provisioned.streamProtocol === 'moonlight-wireguard') {
+      const ephemeralPin = String(crypto.randomInt(1000, 10000));
+      this.sessionPins.set(sessionId, ephemeralPin);
+    }
+
     const vmDetail = app.installRecipe
       ? `${app.badgeLabel} • ${app.installRecipe.sourceType}:${app.installRecipe.sourceRef}`
       : app.badgeLabel;
@@ -193,11 +328,13 @@ export class VmBroker extends EventEmitter {
             ? 'Preparing zero-cost Instant Web App viewport'
             : app.computeTier === 'tier0-local'
               ? 'Preparing zero-cost Local RAM Sandbox'
-              : app.guestOs === 'windows'
-                ? 'Waking Windows 11 GPU Gaming VM (Sunshine + WireGuard)'
-                : app.computeTier === 'tier2-linux-gpu'
-                  ? 'Allocating Linux GPU Node via GPU.ai (Vulkan + Moonlight)'
-                  : 'Booting Fast Linux CPU MicroVM (Selkies WebRTC)',
+              : provisioned.providerId === 'homelab'
+                ? 'Connecting to Home PC / Homelab LAN GPU ($0/hr)'
+                : app.guestOs === 'windows'
+                  ? 'Waking Windows 11 GPU Gaming VM (Sunshine + WireGuard)'
+                  : app.computeTier === 'tier2-linux-gpu'
+                    ? 'Allocating Linux GPU Node via GPU.ai (Vulkan + Moonlight)'
+                    : 'Booting Fast Linux CPU MicroVM (Selkies WebRTC)',
         kind: 'vm',
         status: 'pending',
         progressPct: 0,
@@ -208,9 +345,9 @@ export class VmBroker extends EventEmitter {
         label:
           app.webAppUrl
             ? 'Opening sandboxed Web App canvas'
-            : app.streamProtocol === 'local-ram'
+            : provisioned.streamProtocol === 'local-ram'
               ? 'Mounting Tier 0 Console Canvas'
-              : app.streamProtocol === 'moonlight-wireguard'
+              : provisioned.streamProtocol === 'moonlight-wireguard'
                 ? 'Handshaking Moonlight H.264 VA-API + WireGuard tunnel'
                 : 'Connecting hardware-decoded WebRTC stream',
         kind: 'stream',
@@ -218,22 +355,9 @@ export class VmBroker extends EventEmitter {
         progressPct: 0,
         detail: wgTunnel
           ? `wg ${wgTunnel.clientAddress} <-> ${wgTunnel.vmAddress}`
-          : app.webAppUrl || app.streamProtocol
+          : provisioned.streamEndpoint.url || app.webAppUrl || provisioned.streamProtocol
       }
     ];
-
-    const adapter = this.selectAdapter(app);
-    const provisioned = await adapter.provision({
-      sessionId,
-      householdId: household.id,
-      kidId: profile.id,
-      app,
-      saveManifest,
-      liveProvisioningEnabled: this.store.liveCloudProvisioning,
-      maxPricePerHourUsd: Math.max(0.5, household.monthlyBudgetCapUsd - household.monthlySpendUsd),
-      wireguardConfigB64: wgTunnel?.vmConfigBase64,
-      installEnv: Object.keys(installEnv).length > 0 ? installEnv : undefined
-    });
 
     const session: ActiveSession = {
       id: sessionId,
@@ -366,6 +490,7 @@ export class VmBroker extends EventEmitter {
 
     const adapterMap: Record<string, VmProviderAdapter> = {
       gpuai: this.gpuai,
+      fly: this.linuxCpu,
       'windows-gpu': this.windowsGpu,
       'linux-cpu': this.linuxCpu,
       homelab: this.homelab,

@@ -49,15 +49,22 @@ jobs:
           PEPPER_BUILD_GUI: '1'
         run: ./os/netboot/build-os-images.sh --with-gui
 
-      - name: Verify Stage 1 GUI Kiosk SquashFS Contents
+      - name: Verify Stage 1 GUI Kiosk & Stage 0 Initramfs Contents
         run: |
           test -s os/netboot/out/stage1-harness.squashfs
           test -s os/netboot/out/stage1-gui.squashfs
+          test -s os/netboot/out/initramfs-stage1.img
           unsquashfs -ll os/netboot/out/stage1-gui.squashfs > /tmp/stage1-gui-files.txt
+          grep -q 'usr/bin/moonlight' /tmp/stage1-gui-files.txt
+          grep -q 'usr/bin/moonlight-qt' /tmp/stage1-gui-files.txt
+          grep -q 'usr/bin/wg-quick' /tmp/stage1-gui-files.txt
           grep -q 'usr/bin/cage' /tmp/stage1-gui-files.txt
           grep -q 'usr/bin/chromium' /tmp/stage1-gui-files.txt
           grep -q 'usr/local/bin/pepper-harnessd' /tmp/stage1-gui-files.txt
           grep -q 'radeonsi_drv_video.so' /tmp/stage1-gui-files.txt
+          gzip -dc os/netboot/out/initramfs-stage1.img | cpio -it 2>/dev/null > /tmp/initramfs-files.txt
+          grep -q 'wireguard\.ko' /tmp/initramfs-files.txt
+          grep -q 'tun\.ko' /tmp/initramfs-files.txt
 
       - name: Build <2MB iPXE EFI & ISO Stubs
         run: |

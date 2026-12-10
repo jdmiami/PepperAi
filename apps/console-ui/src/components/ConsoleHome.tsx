@@ -1,20 +1,25 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AI_PROVIDER_META,
+  createDefaultHouseholdBranding,
+  isHourWithinPlaytimeSchedule,
   type ActiveSession,
   type AiProvidersState,
   type CatalogItem,
+  type HouseholdBranding,
   type KidProfile,
   type PepperMood
 } from '@pepperai/shared';
 import { pepperApi, type CatalogItemWithPolicy } from '../api/client';
 import { usePepperVoice } from '../hooks/useVoice';
+import { formatHour12 } from '../utils/branding';
 import { PepperMascot } from './PepperMascot';
 
 interface ConsoleHomeProps {
   profile: Omit<KidProfile, 'pin'>;
   catalog: CatalogItemWithPolicy[];
   aiProviders: AiProvidersState;
+  branding?: HouseholdBranding;
   onRefreshCatalog: () => Promise<void>;
   onStartSession: (session: ActiveSession) => void;
   onOpenStore: () => void;
@@ -82,15 +87,19 @@ export function ConsoleHome({
   profile,
   catalog,
   aiProviders,
+  branding,
   onRefreshCatalog,
   onStartSession,
   onOpenStore,
   onOpenMiniBrowser,
   onOpenAiHub
 }: ConsoleHomeProps) {
+  const activeBranding = branding ?? createDefaultHouseholdBranding();
+  const mascotName = activeBranding.mascotName || 'Pepper';
+
   const [prompt, setPrompt] = useState('');
   const [pepperReply, setPepperReply] = useState(
-    `Hey ${profile.name}! I'm Pepper. Ask me to play, build, learn, or even install new games and GitHub repos — I'll pick the smartest Local, Linux CPU, or Cloud GPU computer for you!`
+    `Hey ${profile.name}! I'm ${mascotName}. Ask me to play, build, learn, or even install new games and GitHub repos — I'll pick the smartest Local, Linux CPU, or Cloud GPU computer for you!`
   );
   const [mood, setMood] = useState<PepperMood>('happy');
   const [suggestions, setSuggestions] = useState<string[]>(DEFAULT_PROMPTS);
@@ -102,6 +111,12 @@ export function ConsoleHome({
   useEffect(() => {
     setLlmBadge(aiProviders.activeProvider);
   }, [aiProviders.activeProvider]);
+
+  useEffect(() => {
+    setPepperReply(
+      `Hey ${profile.name}! I'm ${mascotName}. Ask me to play, build, learn, or even install new games and GitHub repos — I'll pick the smartest Local, Linux CPU, or Cloud GPU computer for you!`
+    );
+  }, [mascotName, profile.id, profile.name]);
 
   const chatGptConnected =
     Boolean(aiProviders.providers['chatgpt-account']?.accountConnected) ||
@@ -130,13 +145,13 @@ export function ConsoleHome({
           onStartSession(res.session);
         }
       } catch (err) {
-        setPepperReply(err instanceof Error ? err.message : 'Oops! Pepper had a hiccup—try asking again!');
+        setPepperReply(err instanceof Error ? err.message : `Oops! ${mascotName} had a hiccup—try asking again!`);
         setMood('curious');
       } finally {
         setBusy(false);
       }
     },
-    [busy, onRefreshCatalog, onStartSession, profile.id]
+    [busy, mascotName, onRefreshCatalog, onStartSession, profile.id]
   );
 
   const { listening, startListening, speak, voiceEnabled, setVoiceEnabled } = usePepperVoice((transcript) => {
@@ -178,18 +193,37 @@ export function ConsoleHome({
     }
   };
 
-  const visibleItems = filter === 'all' ? catalog : catalog.filter((c) => c.category === filter);
+  const pinnedAppIds = profile.pinnedAppIds ?? [];
+  const pinnedSet = useMemo(() => new Set(pinnedAppIds), [pinnedAppIds]);
+
+  const visibleItems = useMemo(() => {
+    const filtered = filter === 'all' ? catalog : catalog.filter((c) => c.category === filter);
+    return [...filtered].sort((a, b) => {
+      const aPinned = pinnedSet.has(a.id) ? 0 : 1;
+      const bPinned = pinnedSet.has(b.id) ? 0 : 1;
+      if (aPinned !== bPinned) return aPinned - bPinned;
+      if (aPinned === 0) {
+        return pinnedAppIds.indexOf(a.id) - pinnedAppIds.indexOf(b.id);
+      }
+      return 0;
+    });
+  }, [catalog, filter, pinnedAppIds, pinnedSet]);
+
+  const pinnedVisibleCount = visibleItems.filter((item) => pinnedSet.has(item.id)).length;
+  const schedule = profile.schedule;
+  const isQuietHoursLocked =
+    Boolean(schedule?.enabled) && !isHourWithinPlaytimeSchedule(schedule!, new Date().getHours());
 
   return (
     <main className="console-main">
-      {/* Pepper AI Companion Hero */}
-      <section className="pepper-hero" aria-label="Pepper AI Companion">
+      {/* AI Companion Hero */}
+      <section className="pepper-hero" aria-label={`${mascotName} AI Companion`}>
         <PepperMascot mood={listening ? 'curious' : mood} size={116} speaking={listening || busy} />
         <div className="pepper-speech">
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <span style={{ fontWeight: 800, fontSize: '0.82rem', color: 'var(--pepper)', letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                Pepper AI Harness • {llmBadge}
+                {mascotName} AI Harness • {llmBadge}
               </span>
               <button
                 id="home-ai-brain-pill"
@@ -253,14 +287,14 @@ export function ConsoleHome({
               type="text"
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
-              placeholder={`Ask Pepper anything, ${profile.name}... (e.g. "Build a volcano in Minecraft!" or "Install godot")`}
+              placeholder={`Ask ${mascotName} anything, ${profile.name}... (e.g. "Build a volcano in Minecraft!" or "Install godot")`}
               disabled={busy}
             />
             <button type="button" className="btn btn-teal" onClick={startListening} disabled={busy}>
               {listening ? '🎙 Listening...' : '🎙 Push to Talk'}
             </button>
             <button id="pepper-send-btn" type="submit" className="btn btn-primary" disabled={busy || !prompt.trim()}>
-              {busy ? 'Routing...' : 'Ask Pepper'}
+              {busy ? 'Routing...' : `Ask ${mascotName}`}
             </button>
           </form>
 
@@ -277,7 +311,7 @@ export function ConsoleHome({
       {/* Curated + Installed Console Tile Grid */}
       <section aria-label="Console Shelf">
         <div className="section-header" style={{ marginBottom: 16 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <h1 className="section-title">{profile.name}&apos;s Console Shelf</h1>
             <button
               id="home-install-apps-btn"
@@ -287,6 +321,21 @@ export function ConsoleHome({
             >
               📦 Install Apps &amp; Repos
             </button>
+            {pinnedVisibleCount > 0 && (
+              <span id="home-pinned-badge" className="pinned-header-badge">
+                ★ Pinned Favorites ({pinnedVisibleCount})
+              </span>
+            )}
+            {schedule?.enabled && (
+              <span
+                id="home-schedule-indicator"
+                className={`schedule-status-pill ${isQuietHoursLocked ? 'locked' : 'open'}`}
+              >
+                🌙 {isQuietHoursLocked ? 'Quiet Hours Active' : 'Playtime'}: {formatHour12(schedule.startHour)} –{' '}
+                {formatHour12(schedule.endHour)}
+                {schedule.weekendBonusMinutes > 0 ? ` (+${schedule.weekendBonusMinutes}m wknd)` : ''}
+              </span>
+            )}
           </div>
           <div className="filter-tabs" role="tablist">
             {(['all', 'play', 'create', 'learn', 'explore'] as const).map((tab) => (
@@ -306,21 +355,27 @@ export function ConsoleHome({
         <div className="catalog-grid">
           {visibleItems.map((item) => {
             const needsParent = !item.policy.allowed && item.policy.requiresParentApproval;
+            const isPinned = pinnedSet.has(item.id);
             return (
               <div key={item.id} className="game-tile-wrap">
                 <button
                   id={`tile-${item.id}`}
-                  className="game-tile"
+                  className={`game-tile ${isPinned ? 'game-tile-pinned' : ''}`}
                   onClick={() => void handleTileLaunch(item)}
                   disabled={busy}
                 >
                   <div className="tile-artwork" style={{ background: item.accentColor }}>
                     <TileCoverArt appId={item.id} color={item.accentColor} />
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, position: 'relative', zIndex: 1 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, position: 'relative', zIndex: 1, flexWrap: 'wrap' }}>
                       <span className="tile-tier-badge">{item.badgeLabel}</span>
-                      {item.isCustomInstalled && (
-                        <span className="installed-pill">Installed</span>
-                      )}
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                        {isPinned && (
+                          <span className="pinned-tile-pill">★ Pinned</span>
+                        )}
+                        {item.isCustomInstalled && (
+                          <span className="installed-pill">Installed</span>
+                        )}
+                      </div>
                     </div>
                     <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.74rem', fontWeight: 700, opacity: 0.92, position: 'relative', zIndex: 1 }}>
                       {item.webAppUrl
@@ -340,7 +395,9 @@ export function ConsoleHome({
                       {needsParent ? (
                         <span className="approval-badge">Ask Parent</span>
                       ) : !item.policy.allowed ? (
-                        <span className="approval-badge">Paused</span>
+                        <span className="approval-badge">
+                          {item.policy.flaggedCategory === 'bedtime' ? 'Quiet Hours' : 'Paused'}
+                        </span>
                       ) : (
                         <span style={{ color: 'var(--leaf)' }}>Ready to Play →</span>
                       )}

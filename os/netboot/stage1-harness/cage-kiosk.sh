@@ -10,8 +10,24 @@ set -eu
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/0}"
 export WLR_LIBINPUT_NO_DEVICES=1
 export LIBVA_DRIVER_NAME="${LIBVA_DRIVER_NAME:-radeonsi}"
+export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-wayland}"
+export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-wayland}"
 export PEPPER_CONTROL_PLANE="${PEPPER_CONTROL_PLANE:-http://10.0.2.2:4321}"
 export PEPPER_UI_URL="${PEPPER_UI_URL:-${PEPPER_CONTROL_PLANE}}"
+case "$PEPPER_UI_URL" in
+  *harness=*) ;;
+  *#*)
+    UI_BASE="${PEPPER_UI_URL%%#*}"
+    UI_FRAG="#${PEPPER_UI_URL#*#}"
+    case "$UI_BASE" in
+      *\?*) PEPPER_UI_URL="${UI_BASE}&harness=1${UI_FRAG}" ;;
+      *) PEPPER_UI_URL="${UI_BASE}?harness=1${UI_FRAG}" ;;
+    esac
+    ;;
+  *\?*) PEPPER_UI_URL="${PEPPER_UI_URL}&harness=1" ;;
+  *) PEPPER_UI_URL="${PEPPER_UI_URL}?harness=1" ;;
+esac
+export PEPPER_UI_URL
 export PEPPER_MODULES_DIR="${PEPPER_MODULES_DIR:-/run/pepper/modules}"
 export PEPPER_BROWSER_PROFILE="${PEPPER_BROWSER_PROFILE:-/tmp/pepper-browser-profile}"
 export PEPPER_STAGE1_PROFILE="${PEPPER_STAGE1_PROFILE:-gui}"

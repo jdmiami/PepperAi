@@ -1,12 +1,90 @@
 import type {
   AgeTier,
+  BrandingThemePreset,
   CatalogItem,
   ComputeTier,
+  HouseholdBranding,
   InstallSourceType,
   KidProfile,
+  PlaytimeSchedule,
   SafetyEvaluation
 } from './types.js';
 import { findStoreAppBySource } from './catalog.js';
+
+export const BRANDING_THEME_PRESETS: BrandingThemePreset[] = [
+  {
+    id: 'citrus-coral',
+    name: 'Citrus Coral',
+    description: 'Warm sunset coral paired with bright ocean teal',
+    accentColor: '#FF6B35',
+    secondaryColor: '#0EA5A4'
+  },
+  {
+    id: 'arcade-cobalt',
+    name: 'Arcade Cobalt',
+    description: 'Electric arcade blue with golden trophy highlights',
+    accentColor: '#2563EB',
+    secondaryColor: '#F59E0B'
+  },
+  {
+    id: 'forest-explorer',
+    name: 'Forest Explorer',
+    description: 'Fresh emerald canopy green with bright sky blue',
+    accentColor: '#16A34A',
+    secondaryColor: '#0284C7'
+  },
+  {
+    id: 'berry-pop',
+    name: 'Berry Pop',
+    description: 'Vibrant berry rose with playful studio violet',
+    accentColor: '#E11D48',
+    secondaryColor: '#7C3AED'
+  },
+  {
+    id: 'sunset-gold',
+    name: 'Sunset Gold',
+    description: 'Glowing tangerine orange with crisp meadow green',
+    accentColor: '#EA580C',
+    secondaryColor: '#059669'
+  }
+];
+
+export function createDefaultHouseholdBranding(): HouseholdBranding {
+  return {
+    consoleTitle: 'PepperAi',
+    tagline: 'Kid-Safe Cloud Console',
+    mascotName: 'Pepper',
+    accentColor: '#FF6B35',
+    secondaryColor: '#0EA5A4',
+    welcomeMessage: 'Pick your explorer profile to start creating, learning, and playing!'
+  };
+}
+
+export function createDefaultPlaytimeSchedule(ageTier: AgeTier = 'explorer'): PlaytimeSchedule {
+  return {
+    enabled: false,
+    startHour: 7,
+    endHour: ageTier === 'explorer' ? 20 : ageTier === 'builder' ? 21 : 22,
+    weekendBonusMinutes: 30
+  };
+}
+
+export function isHourWithinPlaytimeSchedule(schedule: PlaytimeSchedule, hour: number): boolean {
+  if (!schedule.enabled) {
+    return true;
+  }
+  const start = Math.max(0, Math.min(24, Math.floor(schedule.startHour)));
+  const end = Math.max(0, Math.min(24, Math.floor(schedule.endHour)));
+  const normalizedHour = ((Math.floor(hour) % 24) + 24) % 24;
+
+  if (start < end) {
+    return normalizedHour >= start && normalizedHour < end;
+  }
+  if (start > end) {
+    return normalizedHour >= start || normalizedHour < end;
+  }
+  return false;
+}
 
 const AGE_TIER_RANK: Record<AgeTier, number> = {
   explorer: 1,
@@ -66,6 +144,7 @@ export function evaluateLaunchPolicy(params: {
   monthlySpendUsd: number;
   monthlyBudgetCapUsd: number;
   currentHour?: number;
+  nowHour?: number;
 }): SafetyEvaluation {
   const { profile, app, monthlySpendUsd, monthlyBudgetCapUsd } = params;
 
@@ -91,7 +170,24 @@ export function evaluateLaunchPolicy(params: {
     };
   }
 
-  if (typeof params.currentHour === 'number' && params.currentHour >= profile.bedtimeHour) {
+  const explicitHour =
+    typeof params.nowHour === 'number'
+      ? params.nowHour
+      : typeof params.currentHour === 'number'
+        ? params.currentHour
+        : undefined;
+  const effectiveHour = explicitHour ?? new Date().getHours();
+
+  if (profile.schedule?.enabled) {
+    if (!isHourWithinPlaytimeSchedule(profile.schedule, effectiveHour)) {
+      return {
+        allowed: false,
+        flaggedCategory: 'bedtime',
+        reason: 'Quiet hours / bedtime schedule active',
+        kidFriendlyMessage: `Quiet hours are active on PepperAi right now! Playtime opens between ${profile.schedule.startHour}:00 and ${profile.schedule.endHour}:00. See you then!`
+      };
+    }
+  } else if (typeof explicitHour === 'number' && explicitHour >= profile.bedtimeHour) {
     return {
       allowed: false,
       flaggedCategory: 'bedtime',
@@ -109,6 +205,21 @@ export function evaluateLaunchPolicy(params: {
       flaggedCategory: 'age-tier',
       reason: `App requires ${app.minAgeTier} tier (profile is ${profile.ageTier})`,
       kidFriendlyMessage: `${app.title} is rated for older players (${app.minAgeTier}+). I can send a quick ask to your parent's dashboard if you'd like!`
+    };
+  }
+
+  if (
+    Array.isArray(profile.allowedTiers) &&
+    profile.allowedTiers.length > 0 &&
+    !profile.allowedTiers.includes(app.computeTier) &&
+    !explicitlyApproved
+  ) {
+    return {
+      allowed: false,
+      requiresParentApproval: true,
+      flaggedCategory: 'parent-approval',
+      reason: `Compute tier ${app.computeTier} is not enabled for ${profile.name}`,
+      kidFriendlyMessage: `${app.title} runs on ${app.computeTier} compute and needs a quick parent thumbs-up first!`
     };
   }
 

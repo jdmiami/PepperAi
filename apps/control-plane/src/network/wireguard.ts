@@ -13,6 +13,7 @@ export interface SessionWireGuardTunnel {
   clientPublicKey: string;
   vmPublicKey: string;
   clientConfig: string;
+  clientConfigBase64: string;
   vmConfig: string;
   vmConfigBase64: string;
 }
@@ -84,6 +85,7 @@ export function createSessionWireGuardTunnel(sessionId: string): SessionWireGuar
     clientPublicKey: clientKeys.publicKey,
     vmPublicKey: vmKeys.publicKey,
     clientConfig,
+    clientConfigBase64: Buffer.from(clientConfig, 'utf-8').toString('base64'),
     vmConfig,
     vmConfigBase64: Buffer.from(vmConfig, 'utf-8').toString('base64')
   };

@@ -39,9 +39,10 @@ echo "  PepperAi Seed — Stage 0 Online Thin-Client Boot"
 echo "  Zero Local OS Bloat • 100% RAM-Resident Boot"
 echo "=========================================================="
 
-# 1. Load essential kernel modules (af_packet for DHCP, USB, filesystems, zram, Lenovo 80TJ Wi-Fi/LAN/GPU)
+# 1. Load essential kernel modules (af_packet for DHCP, WireGuard/TUN, USB, filesystems, zram, Lenovo 80TJ Wi-Fi/LAN/GPU)
 for mod in \
   af_packet zram loop squashfs overlay vfat nls_cp437 nls_iso8859-1 \
+  tun udp_tunnel ip6_udp_tunnel wireguard \
   xhci-pci ehci-pci usb-storage uas sd_mod virtio_blk virtio_pci \
   virtio_net r8169 e1000 e1000e \
   ath10k_pci rtl8821ae iwlwifi rtw89_pci ath11k_pci \
@@ -160,6 +161,10 @@ mount -t overlay overlay \
   /mnt/newroot
 
 mkdir -p /mnt/newroot/run/pepper /mnt/newroot/proc /mnt/newroot/sys /mnt/newroot/dev
+if [ -d /lib/modules ] && [ ! -d /mnt/newroot/lib/modules ]; then
+  mkdir -p /mnt/newroot/lib
+  cp -a /lib/modules /mnt/newroot/lib/modules 2>/dev/null || true
+fi
 mount --move /run/pepper /mnt/newroot/run/pepper
 
 echo "[PepperSeed] Switching root into Stage 1 Pepper AI Harness (${PEPPER_STAGE1_PROFILE})..."

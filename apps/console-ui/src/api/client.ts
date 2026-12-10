@@ -1,9 +1,13 @@
 import {
   AI_PROVIDER_LIST,
   AI_PROVIDER_META,
+  CLOUD_PROVIDER_IDS,
+  CLOUD_PROVIDER_META,
   CURATED_STORE_APPS,
   DEFAULT_MINI_BROWSER_BOOKMARKS,
   createDefaultAiProvidersState,
+  createDefaultCloudProvidersState,
+  createDefaultHouseholdBranding,
   type ActiveSession,
   type AiProviderId,
   type AiProviderKeyStatus,
@@ -11,17 +15,30 @@ import {
   type AiProvidersState,
   type BootManifest,
   type CatalogItem,
+  type CloudProviderId,
+  type CloudProviderMeta,
+  type CloudProvidersState,
+  type CloudProviderStatus,
+  type CloudProviderTestResult,
+  type CloudProviderUpdateRequest,
   type ComputeTier,
+  type HarnessStatusSnapshot,
+  type HarnessStreamLaunchPayload,
+  type HarnessStreamLaunchResult,
+  type HarnessStreamStopResult,
+  type HouseholdBranding,
   type HouseholdState,
   type InstallCatalogRequest,
   type InstallRecipe,
   type InstallResult,
   type KidProfile,
+  type KidProfileUpdateRequest,
   type MiniBrowserBookmark,
   type PairedDevice,
   type PendingApproval,
   type PepperAskResponse,
   type PinSymbol,
+  type PlaytimeSchedule,
   type ProviderConfigSummary,
   type SafetyEvaluation,
   type VaultCredentialEntry,
@@ -31,6 +48,7 @@ import {
 
 const API_BASE = '';
 const HARNESS_DAEMON_BASE = 'http://127.0.0.1:4322';
+const HARNESS_TIMEOUT_MS = 1200;
 
 export type CatalogItemWithPolicy = CatalogItem & { policy: SafetyEvaluation };
 
@@ -47,7 +65,9 @@ export interface DeviceHandshakeResponse {
     pairingCode: string;
     monthlyBudgetCapUsd: number;
     monthlySpendUsd: number;
+    branding?: HouseholdBranding;
   };
+  branding?: HouseholdBranding;
   profiles: Array<Omit<KidProfile, 'pin'>>;
 }
 
@@ -60,6 +80,39 @@ export interface ParentOverviewResponse {
     types: Array<{ gpu_type: string; vram_gb?: number; min_price_per_hour?: number; available?: boolean }>;
   };
   catalog: CatalogItem[];
+  branding?: HouseholdBranding;
+  cloudProviders?: CloudProvidersState;
+  cloudProvidersMeta?: CloudProviderMeta[];
+}
+
+export interface CloudProvidersResponse {
+  state: CloudProvidersState;
+  providers: CloudProviderMeta[];
+  gpuAiCatalog?: ParentOverviewResponse['gpuAiCatalog'];
+}
+
+export interface BrandingResponse {
+  branding: HouseholdBranding;
+  householdName?: string;
+}
+
+export interface UpdateBrandingPayload extends Partial<HouseholdBranding> {
+  householdName?: string;
+}
+
+export interface AddKidProfilePayload {
+  name: string;
+  age: number;
+  ageTier: 'explorer' | 'builder' | 'teen';
+  avatarEmoji: string;
+  avatarColor?: string;
+  pin: PinSymbol[];
+  pinSymbols?: PinSymbol[];
+  dailyLimitMinutes?: number;
+  bedtimeHour?: number;
+  allowedTiers?: ComputeTier[];
+  schedule?: PlaytimeSchedule;
+  pinnedAppIds?: string[];
 }
 
 export interface StoreCatalogResponse {
@@ -204,11 +257,199 @@ function normalizeAiState(raw: Record<string, unknown>): AiProvidersState {
   };
 }
 
+function normalizeCloudProvidersState(raw: Record<string, unknown>): CloudProvidersState {
+  const candidate = (raw.state ?? raw.cloudProviders ?? raw) as Partial<CloudProvidersState> | undefined;
+  const fallback = createDefaultCloudProvidersState();
+  if (!candidate || !candidate.providers) {
+    return fallback;
+  }
+  const mergedProviders = { ...fallback.providers };
+  for (const id of CLOUD_PROVIDER_IDS) {
+    const incoming = candidate.providers[id];
+    if (incoming) {
+      mergedProviders[id] = { ...mergedProviders[id], ...incoming };
+    }
+  }
+  return {
+    providers: mergedProviders,
+    preferHomelabFirst:
+      typeof candidate.preferHomelabFirst === 'boolean'
+        ? candidate.preferHomelabFirst
+        : fallback.preferHomelabFirst,
+    autoTerminateMinutes:
+      typeof candidate.autoTerminateMinutes === 'number' && Number.isFinite(candidate.autoTerminateMinutes)
+        ? candidate.autoTerminateMinutes
+        : fallback.autoTerminateMinutes
+  };
+}
+
+function normalizeBrandingResponse(raw: Record<string, unknown>): BrandingResponse {
+  const fallback = createDefaultHouseholdBranding();
+  const candidate = (raw.branding ?? raw) as Partial<HouseholdBranding> | undefined;
+  const branding: HouseholdBranding = {
+    consoleTitle:
+      typeof candidate?.consoleTitle === 'string' && candidate.consoleTitle.trim()
+        ? candidate.consoleTitle
+        : fallback.consoleTitle,
+    tagline:
+      typeof candidate?.tagline === 'string' && candidate.tagline.trim()
+        ? candidate.tagline
+        : fallback.tagline,
+    mascotName:
+      typeof candidate?.mascotName === 'string' && candidate.mascotName.trim()
+        ? candidate.mascotName
+        : fallback.mascotName,
+    accentColor:
+      typeof candidate?.accentColor === 'string' && /^#[0-9a-f]{6}$/i.test(candidate.accentColor)
+        ? candidate.accentColor
+        : fallback.accentColor,
+    secondaryColor:
+      typeof candidate?.secondaryColor === 'string' && /^#[0-9a-f]{6}$/i.test(candidate.secondaryColor)
+        ? candidate.secondaryColor
+        : fallback.secondaryColor,
+    welcomeMessage:
+      typeof candidate?.welcomeMessage === 'string' && candidate.welcomeMessage.trim()
+        ? candidate.welcomeMessage
+        : fallback.welcomeMessage
+  };
+  const householdName =
+    typeof raw.householdName === 'string'
+      ? raw.householdName
+      : typeof raw.name === 'string'
+        ? raw.name
+        : undefined;
+  return { branding, householdName };
+}
+
+const HARNESS_SESSION_STORAGE_KEY = 'pepper_thin_client_harness';
+
+/**
+ * Detects whether the UI is running inside the bare-metal Cage thin-client kiosk
+ * (which launches Chromium with `?harness=1`) and persists that flag in `sessionStorage`
+ * across in-app navigations. Standard desktop browsers return `false` so mounting
+ * panels never emit spurious `net::ERR_CONNECTION_REFUSED` console errors against
+ * `http://127.0.0.1:4322`.
+ */
+export function isThinClientHarnessMode(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const explicit = params.get('harness');
+    if (explicit === '1' || explicit === 'true') {
+      window.sessionStorage.setItem(HARNESS_SESSION_STORAGE_KEY, '1');
+      return true;
+    }
+    if (explicit === '0' || explicit === 'false') {
+      window.sessionStorage.removeItem(HARNESS_SESSION_STORAGE_KEY);
+      return false;
+    }
+    return window.sessionStorage.getItem(HARNESS_SESSION_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Fetches live hardware & streaming readiness from the local thin-client Rust harness daemon
+ * (`GET http://127.0.0.1:4322/status`) with a 1.2s timeout when running in thin-client
+ * `?harness=1` mode (or when `force: true` is passed). Returns `null` cleanly on desktop
+ * browsers without emitting `ERR_CONNECTION_REFUSED`.
+ */
+export async function fetchHarnessStatus(options?: { force?: boolean }): Promise<HarnessStatusSnapshot | null> {
+  if (typeof window === 'undefined') return null;
+  if (!options?.force && !isThinClientHarnessMode()) return null;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), HARNESS_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${HARNESS_DAEMON_BASE}/status`, {
+      method: 'GET',
+      signal: controller.signal
+    });
+    if (!res.ok) return null;
+    const raw = (await res.json()) as Partial<HarnessStatusSnapshot>;
+    return {
+      deviceId: raw.deviceId ?? 'thin-client',
+      controlPlaneUrl: raw.controlPlaneUrl ?? '',
+      online: Boolean(raw.online ?? true),
+      latencyMs: typeof raw.latencyMs === 'number' ? raw.latencyMs : null,
+      bootMode: raw.bootMode ?? 'pepper-seed',
+      cpuCores: typeof raw.cpuCores === 'number' ? raw.cpuCores : 4,
+      cpuModel: raw.cpuModel ?? 'Thin Client CPU',
+      memoryTotalMb: typeof raw.memoryTotalMb === 'number' ? raw.memoryTotalMb : 4096,
+      interfaces: Array.isArray(raw.interfaces) ? raw.interfaces : [],
+      hydratedModuleCount: typeof raw.hydratedModuleCount === 'number' ? raw.hydratedModuleCount : 0,
+      guiKioskAvailable: Boolean(raw.guiKioskAvailable),
+      stage1Profile: raw.stage1Profile === 'gui' ? 'gui' : 'headless',
+      moonlightAvailable: Boolean(raw.moonlightAvailable),
+      moonlightBinary: typeof raw.moonlightBinary === 'string' ? raw.moonlightBinary : null,
+      wireguardAvailable: Boolean(raw.wireguardAvailable),
+      activeStream: raw.activeStream ?? null
+    };
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+/**
+ * Launches a native hardware-accelerated Moonlight + ephemeral WireGuard stream via
+ * `POST http://127.0.0.1:4322/launch` (1.2s timeout) when thin-client `?harness=1` mode
+ * is active. Returns `null` cleanly in desktop Browser Preview mode without console errors.
+ */
+export async function launchNativeHarnessStream(
+  payload: HarnessStreamLaunchPayload,
+  options?: { force?: boolean }
+): Promise<HarnessStreamLaunchResult | null> {
+  if (typeof window === 'undefined') return null;
+  if (!options?.force && !isThinClientHarnessMode()) return null;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), HARNESS_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${HARNESS_DAEMON_BASE}/launch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as HarnessStreamLaunchResult;
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+/**
+ * Stops any active native Moonlight process and tears down the ephemeral WireGuard tunnel
+ * via `POST http://127.0.0.1:4322/stream/stop` (1.2s timeout) when thin-client `?harness=1`
+ * mode is active. Returns `null` silently on desktop browsers.
+ */
+export async function stopNativeHarnessStream(options?: { force?: boolean }): Promise<HarnessStreamStopResult | null> {
+  if (typeof window === 'undefined') return null;
+  if (!options?.force && !isThinClientHarnessMode()) return null;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), HARNESS_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${HARNESS_DAEMON_BASE}/stream/stop`, {
+      method: 'POST',
+      signal: controller.signal
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as HarnessStreamStopResult;
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 /**
  * Attempts to open a URL inside the bare-metal Cage/Wayland kiosk via the local
  * thin-client Rust harness daemon (`POST http://127.0.0.1:4322/mini-browser/open`)
- * with a strict 1-second timeout. Cleanly falls back to a sized 980×720 browser
- * Secure Auth popup window when running outside the thin-client OS.
+ * when running in thin-client `?harness=1` mode. Cleanly falls back to a sized 980×720
+ * browser Secure Auth popup window when running outside the thin-client OS.
  */
 export async function openHarnessMiniBrowser(rawUrl: string): Promise<HarnessMiniBrowserResult> {
   const url = rawUrl.trim();
@@ -221,30 +462,32 @@ export async function openHarnessMiniBrowser(rawUrl: string): Promise<HarnessMin
     };
   }
 
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 1000);
-  try {
-    const res = await fetch(`${HARNESS_DAEMON_BASE}/mini-browser/open`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url }),
-      signal: controller.signal
-    });
-    if (res.ok) {
-      const payload = (await res.json()) as Partial<HarnessMiniBrowserResult>;
-      if (payload.launched) {
-        return {
-          launched: true,
-          mode: 'chromium-kiosk-popup',
-          url: payload.url || url,
-          note: payload.note || 'Opened in PepperAi Kiosk Secure Auth Window.'
-        };
+  if (isThinClientHarnessMode()) {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 1000);
+    try {
+      const res = await fetch(`${HARNESS_DAEMON_BASE}/mini-browser/open`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url }),
+        signal: controller.signal
+      });
+      if (res.ok) {
+        const payload = (await res.json()) as Partial<HarnessMiniBrowserResult>;
+        if (payload.launched) {
+          return {
+            launched: true,
+            mode: 'chromium-kiosk-popup',
+            url: payload.url || url,
+            note: payload.note || 'Opened in PepperAi Kiosk Secure Auth Window.'
+          };
+        }
       }
+    } catch {
+      // Fall through to standard popup window
+    } finally {
+      window.clearTimeout(timer);
     }
-  } catch {
-    // Expected when not running inside the bare-metal Cage thin-client kiosk
-  } finally {
-    window.clearTimeout(timer);
   }
 
   const features = 'width=980,height=720,resizable=yes,scrollbars=yes,noopener,noreferrer';
@@ -260,7 +503,11 @@ export async function openHarnessMiniBrowser(rawUrl: string): Promise<HarnessMin
 }
 
 export const pepperApi = {
+  isThinClientHarnessMode,
   openHarnessMiniBrowser,
+  fetchHarnessStatus,
+  launchNativeHarnessStream,
+  stopNativeHarnessStream,
 
   fetchBootManifest(deviceId = 'dev-living-room'): Promise<BootManifest> {
     return requestJson<BootManifest>(`/api/v1/boot/manifest?deviceId=${encodeURIComponent(deviceId)}`);
@@ -361,16 +608,28 @@ export const pepperApi = {
     });
   },
 
-  addKidProfile(payload: {
-    name: string;
-    age: number;
-    ageTier: 'explorer' | 'builder' | 'teen';
-    avatarEmoji: string;
-    pin: PinSymbol[];
-  }) {
+  addKidProfile(payload: AddKidProfilePayload): Promise<{ profile: KidProfile; profiles?: KidProfile[] }> {
     return requestJson('/api/v1/parent/profiles', {
       method: 'POST',
       body: JSON.stringify(payload)
+    });
+  },
+
+  updateKidProfile(
+    kidId: string,
+    patch: KidProfileUpdateRequest
+  ): Promise<{ profile: KidProfile; profiles?: KidProfile[] }> {
+    return requestJson(`/api/v1/parent/profiles/${encodeURIComponent(kidId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch)
+    });
+  },
+
+  deleteKidProfile(
+    kidId: string
+  ): Promise<{ deleted?: boolean; removed?: boolean; kidId?: string; profiles?: KidProfile[] }> {
+    return requestJson(`/api/v1/parent/profiles/${encodeURIComponent(kidId)}`, {
+      method: 'DELETE'
     });
   },
 
@@ -685,5 +944,102 @@ export const pepperApi = {
       method: 'DELETE',
       headers: { 'X-Pepper-Vault-Token': token }
     });
+  },
+
+  // =========================================================================
+  // v0.3 Live Cloud Providers, Homelab Streaming & Native Moonlight Payload
+  // =========================================================================
+  async fetchCloudProviders(): Promise<CloudProvidersResponse> {
+    const raw = await requestJson<Record<string, unknown>>('/api/v1/cloud/providers');
+    const state = normalizeCloudProvidersState(raw);
+    const providers = Array.isArray(raw.providers)
+      ? (raw.providers as CloudProviderMeta[])
+      : Array.isArray(raw.cloudProvidersMeta)
+        ? (raw.cloudProvidersMeta as CloudProviderMeta[])
+        : CLOUD_PROVIDER_META;
+    return {
+      state,
+      providers,
+      gpuAiCatalog: raw.gpuAiCatalog as ParentOverviewResponse['gpuAiCatalog'] | undefined
+    };
+  },
+
+  async updateCloudProvider(
+    providerId: CloudProviderId,
+    patch: CloudProviderUpdateRequest
+  ): Promise<{ state: CloudProvidersState; provider: CloudProviderStatus }> {
+    const raw = await requestJson<Record<string, unknown>>(
+      `/api/v1/cloud/providers/${encodeURIComponent(providerId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(patch)
+      }
+    );
+    const state = normalizeCloudProvidersState(raw);
+    return {
+      state,
+      provider: (raw.provider as CloudProviderStatus | undefined) ?? state.providers[providerId]
+    };
+  },
+
+  async updateCloudSettings(patch: {
+    preferHomelabFirst?: boolean;
+    autoTerminateMinutes?: number;
+  }): Promise<{ state: CloudProvidersState }> {
+    const raw = await requestJson<Record<string, unknown>>('/api/v1/cloud/settings', {
+      method: 'PUT',
+      body: JSON.stringify(patch)
+    });
+    return { state: normalizeCloudProvidersState(raw) };
+  },
+
+  async testCloudProvider(
+    providerId: CloudProviderId
+  ): Promise<CloudProviderTestResult & { state?: CloudProvidersState; provider?: CloudProviderStatus }> {
+    const raw = await requestJson<Record<string, unknown>>(
+      `/api/v1/cloud/providers/${encodeURIComponent(providerId)}/test`,
+      { method: 'POST' }
+    );
+    const state = raw.state || raw.cloudProviders ? normalizeCloudProvidersState(raw) : undefined;
+    return {
+      providerId: (raw.providerId as CloudProviderId | undefined) ?? providerId,
+      ok: Boolean(raw.ok),
+      reachable: Boolean(raw.reachable ?? raw.ok),
+      mode: raw.mode === 'live' ? 'live' : 'sandbox',
+      latencyMs: typeof raw.latencyMs === 'number' ? raw.latencyMs : 0,
+      message:
+        typeof raw.message === 'string'
+          ? raw.message
+          : raw.ok
+            ? 'Provider endpoint reachable.'
+            : 'Provider test did not reach host.',
+      details: raw.details as Record<string, string | number | boolean> | undefined,
+      provider: (raw.provider as CloudProviderStatus | undefined) ?? state?.providers[providerId],
+      state
+    };
+  },
+
+  async fetchSessionLaunchPayload(sessionId: string): Promise<HarnessStreamLaunchPayload> {
+    const raw = await requestJson<Record<string, unknown>>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/launch-payload`
+    );
+    const payload = (raw.payload ?? raw) as unknown as HarnessStreamLaunchPayload;
+    return payload;
+  },
+
+  // =========================================================================
+  // v0.3 Household Branding API
+  // =========================================================================
+  async fetchBranding(): Promise<BrandingResponse> {
+    const raw = await requestJson<Record<string, unknown>>('/api/v1/parent/branding');
+    return normalizeBrandingResponse(raw);
+  },
+
+  async updateBranding(patch: UpdateBrandingPayload): Promise<BrandingResponse> {
+    const raw = await requestJson<Record<string, unknown>>('/api/v1/parent/branding', {
+      method: 'PUT',
+      body: JSON.stringify(patch)
+    });
+    return normalizeBrandingResponse(raw);
   }
 };

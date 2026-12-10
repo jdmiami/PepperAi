@@ -3,9 +3,9 @@
 # Builds:
 #   1. os/netboot/out/pepper-harnessd-linux-x86_64   (100% static musl Rust binary)
 #   2. os/netboot/out/stage1-harness.squashfs        (Tiny ~6MB Alpine 3.21 headless RAM rootfs for QEMU/CI selftest)
-#   3. os/netboot/out/stage1-gui.squashfs            (Full Alpine 3.21 Cage + Chromium + radeonsi VA-API Wayland Kiosk rootfs)
+#   3. os/netboot/out/stage1-gui.squashfs            (Full Alpine 3.21 Cage + Chromium + Moonlight-Qt + WireGuard + radeonsi VA-API Wayland Kiosk rootfs)
 #   4. os/netboot/out/vmlinuz-pepper                 (Alpine 3.21 linux-lts kernel for iPXE & Pepper Seed)
-#   5. os/netboot/out/initramfs-stage1.img           (Pepper Seed Wi-Fi + Lenovo 80TJ firmware initramfs)
+#   5. os/netboot/out/initramfs-stage1.img           (Pepper Seed Wi-Fi + WireGuard kmod + Lenovo 80TJ firmware initramfs)
 #   6. os/netboot/out/pepper-seed-80tj-x86_64.img    (Flashable GPT + FAT32 UEFI USB image for Lenovo 80TJ & any x86_64 PC)
 #   7. os/netboot/out/pepper-seed-80tj-x86_64.img.gz (Gzipped USB image ready for Rufus / balenaEtcher)
 #   8. os/netboot/out/SHA256SUMS.txt                 (Cryptographic checksums of all artifacts)
@@ -151,13 +151,19 @@ echo "      Built stage1-harness.squashfs ($(du -h "${OUT_DIR}/stage1-harness.sq
 # 4. Build Stage 1 Graphical Wayland Kiosk SquashFS (stage1-gui.squashfs)
 # ----------------------------------------------------------------------------
 if [ "$PEPPER_BUILD_GUI" = "1" ]; then
-  echo "[4/7] Building Stage 1 Graphical Wayland Kiosk rootfs (Cage + Chromium + radeonsi VA-API)..."
+  echo "[4/7] Building Stage 1 Graphical Wayland Kiosk rootfs (Cage + Chromium + Moonlight-Qt + WireGuard + radeonsi VA-API)..."
   STAGE1_GUI_ROOT="${WORK_DIR}/stage1-gui-root"
   apk_install "$STAGE1_GUI_ROOT" \
     alpine-baselayout busybox musl ca-certificates ca-certificates-bundle curl jq bash \
     dbus seatd eudev cage chromium \
+    moonlight-qt qt6-qtwayland sdl2 \
     mesa-dri-gallium mesa-va-gallium mesa-egl mesa-gl mesa-gbm libva \
     font-dejavu alsa-utils wireguard-tools iproute2
+
+  # Alpine 3.21 community/moonlight-qt installs /usr/bin/moonlight; expose /usr/bin/moonlight-qt alias too
+  if [ -x "${STAGE1_GUI_ROOT}/usr/bin/moonlight" ] && [ ! -e "${STAGE1_GUI_ROOT}/usr/bin/moonlight-qt" ]; then
+    ln -sf /usr/bin/moonlight "${STAGE1_GUI_ROOT}/usr/bin/moonlight-qt"
+  fi
 
   install_stage1_overlay_files "$STAGE1_GUI_ROOT" "gui"
 
@@ -242,6 +248,7 @@ mkdir -p "${MOD_DST}"
 cp -a "${MOD_SRC}"/modules.builtin* "${MOD_SRC}/modules.order" "${MOD_DST}/" 2>/dev/null || true
 
 TARGET_MODULES="af_packet zram loop squashfs overlay vfat nls_cp437 nls_iso8859-1 nls_utf8 \
+  tun udp_tunnel ip6_udp_tunnel wireguard \
   xhci_pci ehci_pci ohci_pci usb_storage uas sd_mod virtio_blk virtio_pci \
   virtio_net r8169 e1000 e1000e \
   ath10k_pci rtl8821ae iwlwifi iwlmvm rtw89_pci ath11k_pci \

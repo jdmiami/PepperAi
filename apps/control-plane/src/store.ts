@@ -3,22 +3,39 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   AI_PROVIDER_META,
+  CLOUD_PROVIDER_IDS,
+  CLOUD_PROVIDER_META_MAP,
   DEFAULT_MINI_BROWSER_BOOKMARKS,
   PEPPER_CATALOG,
   createDefaultAiProvidersState,
+  createDefaultCloudProviderStatus,
+  createDefaultCloudProvidersState,
+  createDefaultHouseholdBranding,
+  createDefaultPlaytimeSchedule,
   maskApiKey,
   type ActiveSession,
   type ActivityLogEntry,
   type AiProviderId,
   type AiProviderKeyStatus,
   type AiProvidersState,
+  type CatalogCategory,
   type CatalogItem,
+  type CloudProviderId,
+  type CloudProviderStatus,
+  type CloudProviderTestResult,
+  type CloudProviderUpdateRequest,
+  type CloudProvidersState,
+  type ComputeTier,
+  type HouseholdBranding,
   type HouseholdState,
   type InstallCatalogRequest,
   type KidProfile,
+  type KidProfileUpdateRequest,
   type MiniBrowserBookmark,
   type PairedDevice,
-  type PendingApproval
+  type PendingApproval,
+  type PinSymbol,
+  type PlaytimeSchedule
 } from '@pepperai/shared';
 import { SecretsStore } from './secrets.js';
 
@@ -32,6 +49,15 @@ const VALID_AI_PROVIDERS: AiProviderId[] = [
   'kid-safe-engine'
 ];
 
+const VALID_PIN_SYMBOLS: readonly PinSymbol[] = ['triangle', 'circle', 'square', 'star'];
+const VALID_COMPUTE_TIERS: readonly ComputeTier[] = [
+  'tier0-local',
+  'tier1-linux-cpu',
+  'tier2-linux-gpu',
+  'tier2-windows-gpu'
+];
+const VALID_CATALOG_CATEGORIES: readonly CatalogCategory[] = ['play', 'create', 'learn', 'explore'];
+
 export function isAiProviderId(value: unknown): value is AiProviderId {
   return typeof value === 'string' && VALID_AI_PROVIDERS.includes(value as AiProviderId);
 }
@@ -44,6 +70,124 @@ export interface UpdateAiProviderInput {
   accountConnected?: boolean;
   accountEmail?: string;
   setActive?: boolean;
+}
+
+export interface BrandingUpdateInput extends Partial<HouseholdBranding> {
+  householdName?: string;
+}
+
+export interface DeleteProfileResult {
+  deleted: boolean;
+  status?: number;
+  error?: string;
+}
+
+function sanitizeHexColor(value: unknown, fallback: string): string {
+  if (typeof value !== 'string') return fallback;
+  const trimmed = value.trim();
+  const sixDigit = /^#([0-9a-fA-F]{6})$/.exec(trimmed);
+  if (sixDigit) {
+    return `#${sixDigit[1].toUpperCase()}`;
+  }
+  const threeDigit = /^#([0-9a-fA-F]{3})$/.exec(trimmed);
+  if (threeDigit) {
+    const [r, g, b] = threeDigit[1].toUpperCase().split('');
+    return `#${r}${r}${g}${g}${b}${b}`;
+  }
+  return fallback;
+}
+
+function sanitizeText(value: unknown, maxLen: number): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = value.replace(/[\x00-\x1f\x7f]/g, '').trim();
+  return cleaned.slice(0, maxLen);
+}
+
+function sanitizePinSymbols(value: unknown): PinSymbol[] | null {
+  if (!Array.isArray(value) || value.length !== 4) return null;
+  const valid = value.every(
+    (item): item is PinSymbol =>
+      typeof item === 'string' && (VALID_PIN_SYMBOLS as readonly string[]).includes(item)
+  );
+  return valid ? [...value] : null;
+}
+
+function sanitizeSchedule(
+  input: Partial<PlaytimeSchedule> | undefined,
+  fallback: PlaytimeSchedule
+): PlaytimeSchedule {
+  if (!input || typeof input !== 'object') return { ...fallback };
+  const startRaw = typeof input.startHour === 'number' && Number.isFinite(input.startHour)
+    ? Math.floor(input.startHour)
+    : fallback.startHour;
+  const endRaw = typeof input.endHour === 'number' && Number.isFinite(input.endHour)
+    ? Math.floor(input.endHour)
+    : fallback.endHour;
+  const bonusRaw =
+    typeof input.weekendBonusMinutes === 'number' && Number.isFinite(input.weekendBonusMinutes)
+      ? Math.floor(input.weekendBonusMinutes)
+      : fallback.weekendBonusMinutes;
+  return {
+    enabled: typeof input.enabled === 'boolean' ? input.enabled : fallback.enabled,
+    startHour: Math.max(0, Math.min(23, startRaw)),
+    endHour: Math.max(1, Math.min(24, endRaw)),
+    weekendBonusMinutes: Math.max(0, Math.min(240, bonusRaw))
+  };
+}
+
+function sanitizeBranding(
+  raw: Partial<HouseholdBranding> | undefined,
+  base: HouseholdBranding
+): HouseholdBranding {
+  if (!raw || typeof raw !== 'object') {
+    return { ...base };
+  }
+  const consoleTitle = sanitizeText(raw.consoleTitle, 48);
+  const tagline = sanitizeText(raw.tagline, 80);
+  const mascotName = sanitizeText(raw.mascotName, 32);
+  const welcomeMessage = sanitizeText(raw.welcomeMessage, 200);
+
+  return {
+    consoleTitle: consoleTitle || base.consoleTitle,
+    tagline: tagline || base.tagline,
+    mascotName: mascotName || base.mascotName,
+    accentColor: sanitizeHexColor(raw.accentColor, base.accentColor),
+    secondaryColor: sanitizeHexColor(raw.secondaryColor, base.secondaryColor),
+    welcomeMessage: welcomeMessage || base.welcomeMessage
+  };
+}
+
+function buildInitialCloudProvidersState(): CloudProvidersState {
+  const state = createDefaultCloudProvidersState();
+  const liveAll = process.env.PEPPER_LIVE_CLOUD_PROVISION === 'true';
+  const gpuAiLive = process.env.PEPPER_GPUAI_SANDBOX === 'false' || liveAll;
+
+  if (process.env.GPUAI_API_BASE?.trim()) {
+    state.providers.gpuai.endpoint = process.env.GPUAI_API_BASE.trim();
+  }
+  state.providers.gpuai.liveMode = gpuAiLive;
+
+  if (process.env.FLY_APP_NAME?.trim()) {
+    state.providers.fly.appName = process.env.FLY_APP_NAME.trim();
+  }
+  if (process.env.FLY_REGION?.trim()) {
+    state.providers.fly.region = process.env.FLY_REGION.trim();
+  }
+  state.providers.fly.liveMode = liveAll;
+
+  const homelabSunshine = process.env.PEPPER_HOMELAB_SUNSHINE_HOST?.trim() || '';
+  const homelabWebRtc = process.env.PEPPER_HOMELAB_WEBRTC_URL?.trim() || '';
+  state.providers.homelab.enabled = process.env.PEPPER_HOMELAB_ENABLED !== 'false';
+  state.providers.homelab.endpoint = homelabSunshine;
+  state.providers.homelab.webrtcUrl = homelabWebRtc;
+  state.providers.homelab.liveMode = Boolean(homelabSunshine || homelabWebRtc);
+
+  if (process.env.AWS_REGION?.trim()) {
+    state.providers['windows-gpu'].region = process.env.AWS_REGION.trim();
+  }
+  state.providers['windows-gpu'].liveMode = liveAll;
+
+  return state;
 }
 
 function resolveDefaultActiveProvider(secrets: SecretsStore): AiProviderId {
@@ -68,6 +212,8 @@ function createDefaultHousehold(secrets: SecretsStore): HouseholdState {
     monthlyBudgetCapUsd: 25.0,
     monthlySpendUsd: 3.42,
     llmProvider: activeProvider,
+    branding: createDefaultHouseholdBranding(),
+    cloudProviders: buildInitialCloudProvidersState(),
     profiles: [
       {
         id: 'kid-maya',
@@ -82,7 +228,9 @@ function createDefaultHousehold(secrets: SecretsStore): HouseholdState {
         bedtimeHour: 21,
         approvedAppIds: ['pixel-sketch', 'math-rocket', 'story-studio', 'scratch-lab', 'minecraft-shaders'],
         blockedAppIds: [],
-        favoriteTheme: 'sunny-arcade'
+        favoriteTheme: 'sunny-arcade',
+        schedule: createDefaultPlaytimeSchedule('explorer'),
+        pinnedAppIds: ['pixel-sketch', 'minecraft-shaders']
       },
       {
         id: 'kid-leo',
@@ -105,7 +253,9 @@ function createDefaultHousehold(secrets: SecretsStore): HouseholdState {
           'blender-3d-maker'
         ],
         blockedAppIds: [],
-        favoriteTheme: 'ocean-forge'
+        favoriteTheme: 'ocean-forge',
+        schedule: createDefaultPlaytimeSchedule('builder'),
+        pinnedAppIds: ['minecraft-shaders', 'blender-3d-maker']
       },
       {
         id: 'parent-alex',
@@ -238,6 +388,53 @@ export class HouseholdStore {
       }
     }
 
+    const mergedBranding = sanitizeBranding(raw.branding, defaults.branding);
+
+    const mergedCloud = buildInitialCloudProvidersState();
+    if (raw.cloudProviders && typeof raw.cloudProviders === 'object') {
+      if (typeof raw.cloudProviders.preferHomelabFirst === 'boolean') {
+        mergedCloud.preferHomelabFirst = raw.cloudProviders.preferHomelabFirst;
+      }
+      if (
+        typeof raw.cloudProviders.autoTerminateMinutes === 'number' &&
+        Number.isFinite(raw.cloudProviders.autoTerminateMinutes)
+      ) {
+        mergedCloud.autoTerminateMinutes = Math.max(
+          5,
+          Math.min(240, Math.round(raw.cloudProviders.autoTerminateMinutes))
+        );
+      }
+      if (raw.cloudProviders.providers) {
+        for (const providerId of CLOUD_PROVIDER_IDS) {
+          const existing = raw.cloudProviders.providers[providerId];
+          const base = mergedCloud.providers[providerId];
+          if (existing) {
+            mergedCloud.providers[providerId] = {
+              ...base,
+              enabled: typeof existing.enabled === 'boolean' ? existing.enabled : base.enabled,
+              liveMode: typeof existing.liveMode === 'boolean' ? existing.liveMode : base.liveMode,
+              configured: Boolean(existing.configured),
+              maskedCredential: existing.maskedCredential,
+              endpoint: typeof existing.endpoint === 'string' ? existing.endpoint : base.endpoint,
+              webrtcUrl: typeof existing.webrtcUrl === 'string' ? existing.webrtcUrl : base.webrtcUrl,
+              appName: typeof existing.appName === 'string' ? existing.appName : base.appName,
+              region: typeof existing.region === 'string' ? existing.region : base.region,
+              gpuType: typeof existing.gpuType === 'string' ? existing.gpuType : base.gpuType,
+              maxPricePerHourUsd:
+                typeof existing.maxPricePerHourUsd === 'number' &&
+                Number.isFinite(existing.maxPricePerHourUsd)
+                  ? Math.max(0, existing.maxPricePerHourUsd)
+                  : base.maxPricePerHourUsd,
+              lastTestedAt: existing.lastTestedAt,
+              lastTestOk: existing.lastTestOk,
+              lastTestMessage: existing.lastTestMessage,
+              latencyMs: existing.latencyMs
+            };
+          }
+        }
+      }
+    }
+
     const bookmarks =
       Array.isArray(raw.miniBrowserBookmarks) && raw.miniBrowserBookmarks.length > 0
         ? raw.miniBrowserBookmarks
@@ -246,6 +443,8 @@ export class HouseholdStore {
     return {
       ...defaults,
       ...raw,
+      branding: mergedBranding,
+      cloudProviders: mergedCloud,
       installedApps: Array.isArray(raw.installedApps) ? raw.installedApps : [],
       aiProviders: mergedAi,
       miniBrowserBookmarks: bookmarks,
@@ -300,6 +499,32 @@ export class HouseholdStore {
         }
       }
     }
+
+    if (!this.state.cloudProviders || !this.state.cloudProviders.providers) {
+      this.state.cloudProviders = buildInitialCloudProvidersState();
+    }
+    for (const providerId of CLOUD_PROVIDER_IDS) {
+      const status =
+        this.state.cloudProviders.providers[providerId] ??
+        createDefaultCloudProviderStatus(providerId);
+      this.state.cloudProviders.providers[providerId] = status;
+
+      const rawCred = this.secrets.getCloudCredential(providerId);
+      const masked = rawCred ? maskApiKey(rawCred) : undefined;
+
+      if (masked) {
+        status.maskedCredential = masked;
+      } else {
+        delete status.maskedCredential;
+      }
+
+      if (providerId === 'homelab') {
+        status.configured = Boolean(status.endpoint?.trim() || status.webrtcUrl?.trim());
+      } else {
+        status.configured = Boolean(rawCred);
+      }
+    }
+
     this.state.llmProvider = ai.activeProvider;
     this.state.vaultConfigured = this.secrets.isVaultConfigured();
   }
@@ -662,6 +887,136 @@ export class HouseholdStore {
     this.save();
   }
 
+  // =========================================================================
+  // Household Branding (v0.3)
+  // =========================================================================
+  getBranding(): { householdName: string; branding: HouseholdBranding } {
+    return {
+      householdName: this.state.name,
+      branding: this.state.branding
+    };
+  }
+
+  updateBranding(patch: BrandingUpdateInput): { householdName: string; branding: HouseholdBranding } {
+    const cleanHouseholdName = sanitizeText(patch.householdName, 64);
+    if (cleanHouseholdName) {
+      this.state.name = cleanHouseholdName;
+    }
+
+    this.state.branding = sanitizeBranding(patch, this.state.branding);
+    this.addActivity({
+      kidId: 'parent-alex',
+      kidName: 'Parent',
+      kind: 'branding',
+      summary: `Updated household branding (${this.state.branding.consoleTitle} • ${this.state.branding.accentColor}).`
+    });
+    this.save();
+    return {
+      householdName: this.state.name,
+      branding: this.state.branding
+    };
+  }
+
+  // =========================================================================
+  // Cloud VM & Homelab Providers Configuration (v0.3)
+  // =========================================================================
+  getCloudProvidersState(): CloudProvidersState {
+    this.syncSecretsIntoState();
+    return this.state.cloudProviders;
+  }
+
+  updateCloudProvider(
+    providerId: CloudProviderId,
+    patch: CloudProviderUpdateRequest
+  ): CloudProvidersState {
+    this.syncSecretsIntoState();
+    const status = this.state.cloudProviders.providers[providerId];
+
+    if (patch.clearCredential === true) {
+      this.secrets.clearCloudCredential(providerId);
+    } else if (typeof patch.credential === 'string' && patch.credential.trim()) {
+      this.secrets.setCloudCredential(providerId, patch.credential.trim());
+    }
+
+    if (typeof patch.enabled === 'boolean') {
+      status.enabled = patch.enabled;
+    }
+    if (typeof patch.liveMode === 'boolean') {
+      status.liveMode = patch.liveMode;
+    }
+    if (typeof patch.endpoint === 'string') {
+      status.endpoint = patch.endpoint.trim();
+    }
+    if (typeof patch.webrtcUrl === 'string') {
+      status.webrtcUrl = patch.webrtcUrl.trim();
+    }
+    if (typeof patch.appName === 'string') {
+      status.appName = patch.appName.trim();
+    }
+    if (typeof patch.region === 'string') {
+      status.region = patch.region.trim();
+    }
+    if (typeof patch.gpuType === 'string') {
+      status.gpuType = patch.gpuType.trim();
+    }
+    if (typeof patch.maxPricePerHourUsd === 'number' && Number.isFinite(patch.maxPricePerHourUsd)) {
+      status.maxPricePerHourUsd = Math.max(0, Number(patch.maxPricePerHourUsd.toFixed(2)));
+    }
+
+    this.syncSecretsIntoState();
+    this.addActivity({
+      kidId: 'parent-alex',
+      kidName: 'Parent',
+      kind: 'cloud-config',
+      summary: `Updated ${CLOUD_PROVIDER_META_MAP[providerId].name} settings (${status.liveMode ? 'Live Mode' : 'Safe Sandbox'}).`
+    });
+    this.save();
+    return this.state.cloudProviders;
+  }
+
+  updateCloudGlobalSettings(patch: {
+    preferHomelabFirst?: boolean;
+    autoTerminateMinutes?: number;
+  }): CloudProvidersState {
+    this.syncSecretsIntoState();
+    if (typeof patch.preferHomelabFirst === 'boolean') {
+      this.state.cloudProviders.preferHomelabFirst = patch.preferHomelabFirst;
+    }
+    if (typeof patch.autoTerminateMinutes === 'number' && Number.isFinite(patch.autoTerminateMinutes)) {
+      this.state.cloudProviders.autoTerminateMinutes = Math.max(
+        5,
+        Math.min(240, Math.round(patch.autoTerminateMinutes))
+      );
+    }
+
+    this.addActivity({
+      kidId: 'parent-alex',
+      kidName: 'Parent',
+      kind: 'cloud-config',
+      summary: `Updated cloud routing (Homelab first: ${this.state.cloudProviders.preferHomelabFirst ? 'ON' : 'OFF'}, auto-terminate: ${this.state.cloudProviders.autoTerminateMinutes}m).`
+    });
+    this.save();
+    return this.state.cloudProviders;
+  }
+
+  recordCloudProviderTest(
+    providerId: CloudProviderId,
+    result: CloudProviderTestResult
+  ): CloudProviderStatus {
+    this.syncSecretsIntoState();
+    const status = this.state.cloudProviders.providers[providerId];
+    status.lastTestedAt = new Date().toISOString();
+    status.lastTestOk = result.ok;
+    status.lastTestMessage = result.message;
+    status.latencyMs = result.latencyMs;
+    this.syncSecretsIntoState();
+    this.save();
+    return status;
+  }
+
+  // =========================================================================
+  // Kid Profiles (Create, Edit, Limits, Delete)
+  // =========================================================================
   addProfile(input: {
     name: string;
     age: number;
@@ -671,38 +1026,227 @@ export class HouseholdStore {
     pin: KidProfile['pin'];
     dailyLimitMinutes?: number;
     bedtimeHour?: number;
+    allowedTiers?: ComputeTier[];
+    schedule?: Partial<PlaytimeSchedule>;
+    pinnedAppIds?: string[];
+    favoriteCategories?: CatalogCategory[];
+    favoriteTheme?: string;
   }): KidProfile {
-    const id = `kid-${input.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${crypto.randomBytes(2).toString('hex')}`;
+    const cleanName = sanitizeText(input.name, 40) || 'Explorer';
+    const id = `kid-${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${crypto.randomBytes(2).toString('hex')}`;
     const defaultApproved =
       input.ageTier === 'explorer'
         ? ['pixel-sketch', 'math-rocket', 'story-studio', 'scratch-lab', 'minecraft-shaders']
         : ['pixel-sketch', 'math-rocket', 'story-studio', 'scratch-lab', 'safe-explorer', 'minecraft-shaders', 'blender-3d-maker'];
+    const validPin = sanitizePinSymbols(input.pin) ?? ['triangle', 'circle', 'square', 'star'];
 
     const profile: KidProfile = {
       id,
-      name: input.name.trim(),
-      age: Math.max(4, Math.min(99, input.age)),
+      name: cleanName,
+      age: Math.max(4, Math.min(99, Math.floor(input.age || 9))),
       ageTier: input.ageTier,
-      avatarEmoji: input.avatarEmoji || '🚀',
-      avatarColor: input.avatarColor || '#0E8F90',
-      pin: input.pin.length === 4 ? input.pin : ['triangle', 'circle', 'square', 'star'],
-      dailyLimitMinutes: input.dailyLimitMinutes ?? (input.ageTier === 'explorer' ? 90 : 120),
+      avatarEmoji: sanitizeText(input.avatarEmoji, 8) || '🚀',
+      avatarColor: sanitizeHexColor(input.avatarColor, '#0E8F90'),
+      pin: validPin,
+      dailyLimitMinutes: Math.max(
+        10,
+        Math.min(1440, Math.floor(input.dailyLimitMinutes ?? (input.ageTier === 'explorer' ? 90 : 120)))
+      ),
       usedMinutesToday: 0,
-      bedtimeHour: input.bedtimeHour ?? (input.ageTier === 'explorer' ? 21 : 22),
+      bedtimeHour: Math.max(
+        1,
+        Math.min(24, Math.floor(input.bedtimeHour ?? (input.ageTier === 'explorer' ? 21 : 22)))
+      ),
       approvedAppIds: defaultApproved,
       blockedAppIds: [],
-      favoriteTheme: 'sunny-arcade'
+      favoriteTheme: sanitizeText(input.favoriteTheme, 40) || 'sunny-arcade',
+      schedule: sanitizeSchedule(input.schedule, createDefaultPlaytimeSchedule(input.ageTier)),
+      ...(Array.isArray(input.pinnedAppIds)
+        ? {
+            pinnedAppIds: Array.from(
+              new Set(input.pinnedAppIds.filter((s): s is string => typeof s === 'string' && s.trim().length > 0))
+            ).slice(0, 24)
+          }
+        : {}),
+      ...(Array.isArray(input.favoriteCategories)
+        ? {
+            favoriteCategories: Array.from(
+              new Set(
+                input.favoriteCategories.filter((c): c is CatalogCategory =>
+                  (VALID_CATALOG_CATEGORIES as readonly string[]).includes(c)
+                )
+              )
+            )
+          }
+        : {}),
+      ...(Array.isArray(input.allowedTiers)
+        ? {
+            allowedTiers: Array.from(
+              new Set(
+                input.allowedTiers.filter((t): t is ComputeTier =>
+                  (VALID_COMPUTE_TIERS as readonly string[]).includes(t)
+                )
+              )
+            )
+          }
+        : {})
     };
 
-    this.state.profiles.splice(Math.max(0, this.state.profiles.length - 1), 0, profile);
+    const insertIdx = this.state.profiles.findIndex((p) => p.ageTier === 'parent');
+    if (insertIdx >= 0) {
+      this.state.profiles.splice(insertIdx, 0, profile);
+    } else {
+      this.state.profiles.push(profile);
+    }
+
     this.addActivity({
       kidId: profile.id,
       kidName: profile.name,
-      kind: 'login',
+      kind: 'profile',
       summary: `Parent added new ${profile.ageTier} profile for ${profile.name} (age ${profile.age}).`
     });
     this.save();
     return profile;
+  }
+
+  updateProfile(kidId: string, patch: KidProfileUpdateRequest): KidProfile | null {
+    const profile = this.getProfile(kidId);
+    if (!profile) return null;
+
+    const cleanName = sanitizeText(patch.name, 40);
+    if (cleanName) {
+      profile.name = cleanName;
+    }
+
+    if (typeof patch.age === 'number' && Number.isFinite(patch.age)) {
+      profile.age = Math.max(4, Math.min(99, Math.floor(patch.age)));
+    }
+
+    if (
+      profile.ageTier !== 'parent' &&
+      (patch.ageTier === 'explorer' || patch.ageTier === 'builder' || patch.ageTier === 'teen')
+    ) {
+      profile.ageTier = patch.ageTier;
+    }
+
+    const cleanEmoji = sanitizeText(patch.avatarEmoji, 8);
+    if (cleanEmoji) {
+      profile.avatarEmoji = cleanEmoji;
+    }
+
+    if (typeof patch.avatarColor === 'string') {
+      profile.avatarColor = sanitizeHexColor(patch.avatarColor, profile.avatarColor);
+    }
+
+    const incomingPin = patch.pin ?? patch.pinSymbols;
+    if (incomingPin !== undefined) {
+      const validPin = sanitizePinSymbols(incomingPin);
+      if (validPin) {
+        profile.pin = validPin;
+      }
+    }
+
+    if (typeof patch.dailyLimitMinutes === 'number' && Number.isFinite(patch.dailyLimitMinutes)) {
+      profile.dailyLimitMinutes = Math.max(10, Math.min(1440, Math.floor(patch.dailyLimitMinutes)));
+    }
+
+    if (typeof patch.bedtimeHour === 'number' && Number.isFinite(patch.bedtimeHour)) {
+      profile.bedtimeHour = Math.max(1, Math.min(24, Math.floor(patch.bedtimeHour)));
+    }
+
+    if (Array.isArray(patch.allowedTiers)) {
+      profile.allowedTiers = Array.from(
+        new Set(
+          patch.allowedTiers.filter((t): t is ComputeTier =>
+            (VALID_COMPUTE_TIERS as readonly string[]).includes(t)
+          )
+        )
+      );
+    }
+
+    if (patch.schedule && typeof patch.schedule === 'object') {
+      const baseSchedule = profile.schedule ?? createDefaultPlaytimeSchedule(profile.ageTier);
+      profile.schedule = sanitizeSchedule(patch.schedule, baseSchedule);
+    }
+
+    if (Array.isArray(patch.pinnedAppIds)) {
+      profile.pinnedAppIds = Array.from(
+        new Set(
+          patch.pinnedAppIds
+            .filter((s): s is string => typeof s === 'string')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        )
+      ).slice(0, 24);
+    }
+
+    if (Array.isArray(patch.favoriteCategories)) {
+      profile.favoriteCategories = Array.from(
+        new Set(
+          patch.favoriteCategories.filter((c): c is CatalogCategory =>
+            (VALID_CATALOG_CATEGORIES as readonly string[]).includes(c)
+          )
+        )
+      );
+    }
+
+    const cleanTheme = sanitizeText(patch.favoriteTheme, 40);
+    if (cleanTheme) {
+      profile.favoriteTheme = cleanTheme;
+    }
+
+    if (Array.isArray(patch.approvedAppIds)) {
+      profile.approvedAppIds = Array.from(
+        new Set(patch.approvedAppIds.filter((s): s is string => typeof s === 'string' && s.trim().length > 0))
+      );
+    }
+
+    if (Array.isArray(patch.blockedAppIds)) {
+      profile.blockedAppIds = Array.from(
+        new Set(patch.blockedAppIds.filter((s): s is string => typeof s === 'string' && s.trim().length > 0))
+      );
+    }
+
+    this.addActivity({
+      kidId: profile.id,
+      kidName: profile.name,
+      kind: 'profile',
+      summary: `Parent updated profile settings for ${profile.name}.`
+    });
+    this.save();
+    return profile;
+  }
+
+  deleteProfile(kidId: string): DeleteProfileResult {
+    const idx = this.state.profiles.findIndex((p) => p.id === kidId);
+    if (idx < 0) {
+      return { deleted: false, status: 404, error: 'Profile not found' };
+    }
+    const target = this.state.profiles[idx];
+    if (target.ageTier === 'parent') {
+      return { deleted: false, status: 400, error: 'Cannot delete the parent profile' };
+    }
+    const kidProfiles = this.state.profiles.filter((p) => p.ageTier !== 'parent');
+    if (kidProfiles.length <= 1) {
+      return {
+        deleted: false,
+        status: 400,
+        error: 'Cannot delete the last remaining kid profile'
+      };
+    }
+
+    this.state.profiles.splice(idx, 1);
+    this.state.pendingApprovals = this.state.pendingApprovals.filter(
+      (a) => !(a.kidId === kidId && a.status === 'pending')
+    );
+    this.addActivity({
+      kidId: 'parent-alex',
+      kidName: 'Parent',
+      kind: 'profile',
+      summary: `Parent removed kid profile "${target.name}".`
+    });
+    this.save();
+    return { deleted: true };
   }
 
   updateProfileLimits(kidId: string, updates: Partial<Pick<KidProfile, 'dailyLimitMinutes' | 'bedtimeHour' | 'approvedAppIds' | 'blockedAppIds'>>): KidProfile | null {

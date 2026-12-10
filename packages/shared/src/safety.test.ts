@@ -1,9 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BRANDING_THEME_PRESETS,
+  createDefaultHouseholdBranding,
+  createDefaultPlaytimeSchedule,
   evaluateInstallPolicy,
   evaluateLaunchPolicy,
-  evaluatePromptSafety
+  evaluatePromptSafety,
+  isHourWithinPlaytimeSchedule
 } from './safety.js';
 import {
   CURATED_STORE_APPS,
@@ -20,7 +24,21 @@ import {
   detectProviderFromApiKey,
   maskApiKey
 } from './ai-providers.js';
-import type { AiProviderId, KidProfile } from './types.js';
+import {
+  CLOUD_PROVIDER_IDS,
+  CLOUD_PROVIDER_META,
+  CLOUD_PROVIDER_META_MAP,
+  createDefaultCloudProvidersState,
+  isCloudProviderId
+} from './cloud-providers.js';
+import type {
+  AiProviderId,
+  CloudProviderId,
+  HarnessStatusSnapshot,
+  HarnessStreamLaunchPayload,
+  KidProfile,
+  KidProfileUpdateRequest
+} from './types.js';
 
 const explorerKid: KidProfile = {
   id: 'kid-maya',
@@ -462,3 +480,257 @@ test('CURATED_STORE_APPS, AI_PROVIDER_META, and DEFAULT_MINI_BROWSER_BOOKMARKS a
   assert.ok(DEFAULT_MINI_BROWSER_BOOKMARKS.some((b) => b.url === 'https://aistudio.google.com/apikey'));
   assert.ok(DEFAULT_MINI_BROWSER_BOOKMARKS.some((b) => b.url === 'pepper://vault'));
 });
+
+test('evaluateLaunchPolicy enforces quiet-hours bedtime schedule and allows daytime windows', () => {
+  const sketch = findCatalogItem('pixel-sketch')!;
+  const scheduledKid: KidProfile = {
+    ...explorerKid,
+    schedule: {
+      enabled: true,
+      startHour: 7,
+      endHour: 20,
+      weekendBonusMinutes: 30
+    }
+  };
+
+  // Early morning (before 7:00) is blocked
+  const earlyBlocked = evaluateLaunchPolicy({
+    profile: scheduledKid,
+    app: sketch,
+    monthlySpendUsd: 0,
+    monthlyBudgetCapUsd: 25,
+    nowHour: 6
+  });
+  assert.equal(earlyBlocked.allowed, false);
+  assert.equal(earlyBlocked.flaggedCategory, 'bedtime');
+  assert.equal(earlyBlocked.reason, 'Quiet hours / bedtime schedule active');
+  assert.ok(earlyBlocked.kidFriendlyMessage?.includes('7:00'));
+
+  // Exact startHour (7:00) and daytime (14:00) and endHour - 1 (19:00) are allowed
+  for (const hour of [7, 14, 19]) {
+    const allowed = evaluateLaunchPolicy({
+      profile: scheduledKid,
+      app: sketch,
+      monthlySpendUsd: 0,
+      monthlyBudgetCapUsd: 25,
+      nowHour: hour
+    });
+    assert.equal(allowed.allowed, true, `Expected hour ${hour} to be allowed within [7, 20)`);
+  }
+
+  // Exact endHour (20:00) and late night (23:00) are blocked
+  for (const hour of [20, 23]) {
+    const blocked = evaluateLaunchPolicy({
+      profile: scheduledKid,
+      app: sketch,
+      monthlySpendUsd: 0,
+      monthlyBudgetCapUsd: 25,
+      nowHour: hour
+    });
+    assert.equal(blocked.allowed, false, `Expected hour ${hour} to be blocked outside [7, 20)`);
+    assert.equal(blocked.flaggedCategory, 'bedtime');
+    assert.equal(blocked.reason, 'Quiet hours / bedtime schedule active');
+  }
+
+  // Disabled schedule does not block early morning
+  const unscheduledKid: KidProfile = {
+    ...explorerKid,
+    schedule: {
+      enabled: false,
+      startHour: 7,
+      endHour: 20,
+      weekendBonusMinutes: 0
+    }
+  };
+  const disabledAllowed = evaluateLaunchPolicy({
+    profile: unscheduledKid,
+    app: sketch,
+    monthlySpendUsd: 0,
+    monthlyBudgetCapUsd: 25,
+    nowHour: 6
+  });
+  assert.equal(disabledAllowed.allowed, true);
+
+  // Parent profile is never blocked by quiet hours
+  const parentWithSchedule: KidProfile = {
+    ...parentProfile,
+    schedule: { enabled: true, startHour: 9, endHour: 17, weekendBonusMinutes: 0 }
+  };
+  const parentAllowed = evaluateLaunchPolicy({
+    profile: parentWithSchedule,
+    app: sketch,
+    monthlySpendUsd: 0,
+    monthlyBudgetCapUsd: 25,
+    nowHour: 23
+  });
+  assert.equal(parentAllowed.allowed, true);
+
+  assert.equal(isHourWithinPlaytimeSchedule(createDefaultPlaytimeSchedule('explorer'), 23), true);
+});
+
+test('evaluateLaunchPolicy respects optional allowedTiers restriction on kid profiles', () => {
+  const scratch = findCatalogItem('scratch-lab')!;
+  const sketch = findCatalogItem('pixel-sketch')!;
+  const localOnlyKid: KidProfile = {
+    ...explorerKid,
+    allowedTiers: ['tier0-local']
+  };
+
+  const blockedCpu = evaluateLaunchPolicy({
+    profile: localOnlyKid,
+    app: scratch,
+    monthlySpendUsd: 0,
+    monthlyBudgetCapUsd: 25,
+    nowHour: 12
+  });
+  assert.equal(blockedCpu.allowed, false);
+  assert.equal(blockedCpu.requiresParentApproval, true);
+  assert.equal(blockedCpu.flaggedCategory, 'parent-approval');
+
+  const allowedLocal = evaluateLaunchPolicy({
+    profile: localOnlyKid,
+    app: sketch,
+    monthlySpendUsd: 0,
+    monthlyBudgetCapUsd: 25,
+    nowHour: 12
+  });
+  assert.equal(allowedLocal.allowed, true);
+});
+
+test('createDefaultCloudProvidersState and CLOUD_PROVIDER_META are well-formed with Safe Sandbox defaults', () => {
+  const stateA = createDefaultCloudProvidersState();
+  const stateB = createDefaultCloudProvidersState();
+
+  assert.notEqual(stateA, stateB);
+  assert.notEqual(stateA.providers.gpuai, stateB.providers.gpuai);
+  assert.equal(stateA.preferHomelabFirst, true);
+  assert.ok(stateA.autoTerminateMinutes > 0);
+
+  const expectedIds: CloudProviderId[] = ['gpuai', 'fly', 'homelab', 'windows-gpu'];
+  assert.deepEqual([...CLOUD_PROVIDER_IDS], expectedIds);
+  assert.equal(CLOUD_PROVIDER_META.length, expectedIds.length);
+
+  for (const id of expectedIds) {
+    assert.equal(isCloudProviderId(id), true);
+    const meta = CLOUD_PROVIDER_META_MAP[id];
+    const status = stateA.providers[id];
+
+    assert.equal(meta.id, id);
+    assert.ok(meta.name.length > 0);
+    assert.ok(meta.role.length > 0);
+    assert.ok(meta.computeTiers.length >= 1);
+    assert.ok(meta.streamProtocols.length >= 1);
+
+    assert.equal(status.id, id);
+    assert.equal(status.name, meta.name);
+    assert.equal(status.role, meta.role);
+    assert.equal(status.enabled, true);
+    assert.equal(status.liveMode, false, `${id} must default to Safe Sandbox ($0) liveMode=false`);
+    assert.equal(status.configured, false);
+  }
+
+  assert.equal(isCloudProviderId('unknown-cloud'), false);
+  assert.equal(isCloudProviderId(null), false);
+});
+
+test('BRANDING_THEME_PRESETS and createDefaultHouseholdBranding are well-formed', () => {
+  const hexColorRegex = /^#[0-9A-Fa-f]{6}$/;
+
+  assert.equal(BRANDING_THEME_PRESETS.length, 5);
+  const expectedPalettes: Array<[string, string, string]> = [
+    ['Citrus Coral', '#FF6B35', '#0EA5A4'],
+    ['Arcade Cobalt', '#2563EB', '#F59E0B'],
+    ['Forest Explorer', '#16A34A', '#0284C7'],
+    ['Berry Pop', '#E11D48', '#7C3AED'],
+    ['Sunset Gold', '#EA580C', '#059669']
+  ];
+
+  const ids = new Set<string>();
+  for (let i = 0; i < expectedPalettes.length; i++) {
+    const [name, accent, secondary] = expectedPalettes[i];
+    const preset = BRANDING_THEME_PRESETS[i];
+    assert.equal(preset.name, name);
+    assert.equal(preset.accentColor, accent);
+    assert.equal(preset.secondaryColor, secondary);
+    assert.match(preset.accentColor, hexColorRegex);
+    assert.match(preset.secondaryColor, hexColorRegex);
+    assert.ok(!ids.has(preset.id), `Duplicate preset id ${preset.id}`);
+    ids.add(preset.id);
+  }
+
+  const brandingA = createDefaultHouseholdBranding();
+  const brandingB = createDefaultHouseholdBranding();
+  assert.notEqual(brandingA, brandingB);
+  assert.equal(brandingA.consoleTitle, 'PepperAi');
+  assert.equal(brandingA.tagline, 'Kid-Safe Cloud Console');
+  assert.equal(brandingA.mascotName, 'Pepper');
+  assert.equal(brandingA.accentColor, '#FF6B35');
+  assert.equal(brandingA.secondaryColor, '#0EA5A4');
+  assert.ok(brandingA.welcomeMessage.length > 0);
+});
+
+test('v0.3.0 stream launch, harness status, and kid profile update contracts match expected shapes', () => {
+  const payload: HarnessStreamLaunchPayload = {
+    sessionId: 'sess-moon-1',
+    protocol: 'moonlight-wireguard',
+    host: '10.88.0.2',
+    port: 47989,
+    appTitle: 'Minecraft Shaders',
+    sunshinePin: '1234',
+    wgConfigB64: 'W0ludGVyZmFjZV0=',
+    codec: 'h264',
+    fps: 60,
+    resolution: '1280x720',
+    bitrateKbps: 12000,
+    hwaccel: 'vaapi'
+  };
+  assert.equal(payload.protocol, 'moonlight-wireguard');
+  assert.equal(payload.hwaccel, 'vaapi');
+
+  const snapshot: HarnessStatusSnapshot = {
+    deviceId: 'dev-lenovo-80tj',
+    controlPlaneUrl: 'http://127.0.0.1:4310',
+    online: true,
+    latencyMs: 4,
+    bootMode: 'pepper-seed-wifi',
+    cpuCores: 4,
+    cpuModel: 'AMD A6-7310 APU',
+    memoryTotalMb: 3892,
+    interfaces: ['wlan0'],
+    hydratedModuleCount: 3,
+    guiKioskAvailable: true,
+    stage1Profile: 'gui',
+    moonlightAvailable: true,
+    moonlightBinary: '/usr/bin/moonlight',
+    wireguardAvailable: true,
+    activeStream: {
+      sessionId: payload.sessionId,
+      protocol: payload.protocol,
+      host: payload.host,
+      appTitle: payload.appTitle,
+      pid: 4242,
+      binary: '/usr/bin/moonlight',
+      wireguardActive: true,
+      startedAtUnix: 1733800000,
+      commandPreview: 'moonlight stream -720 -fps 60 -bitrate 12000 -codec h264 -app "Minecraft Shaders" 10.88.0.2'
+    }
+  };
+  assert.equal(snapshot.moonlightAvailable, true);
+  assert.equal(snapshot.wireguardAvailable, true);
+  assert.equal(snapshot.activeStream?.sessionId, payload.sessionId);
+
+  const update: KidProfileUpdateRequest = {
+    name: 'Maya',
+    age: 8,
+    ageTier: 'explorer',
+    avatarEmoji: '🦊',
+    avatarColor: '#FF6B35',
+    pinSymbols: ['star', 'circle', 'triangle', 'square'],
+    dailyLimitMinutes: 90,
+    allowedTiers: ['tier0-local', 'tier1-linux-cpu'],
+    schedule: { enabled: true, startHour: 7, endHour: 20, weekendBonusMinutes: 30 },
+    pinnedAppIds: ['pixel-sketch', 'minecraft-shaders']
+  };
+  assert.equal(update.pinnedAppIds?.length, 2);
+});
+

@@ -1,13 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
-import type { InstallRecipe } from '@pepperai/shared';
+import {
+  CURATED_STORE_APPS,
+  PEPPER_CATALOG,
+  type HarnessStreamLaunchPayload,
+  type InstallRecipe
+} from '@pepperai/shared';
 import { createControlPlaneApp } from './server.js';
 import { createSessionWireGuardTunnel } from './network/wireguard.js';
-import { buildInstallEnv } from './providers/broker.js';
+import { buildInstallEnv, sanitizeMoonlightAppTitle } from './providers/broker.js';
 
 interface TestServerCtx {
   baseUrl: string;
@@ -737,4 +744,745 @@ test('migrates legacy v0.1 state.json files cleanly into v0.2 schema', async () 
     },
     { preSeedState: legacyV01State }
   );
+});
+
+test('manages cloud providers with masked secrets, real GPU.ai/Fly.io/Homelab probes, Homelab prefer-first routing, and Moonlight launch payload', async () => {
+  // 1. Local mock HTTP server simulating GPU.ai and Fly.io Machines REST APIs
+  const receivedRequests: Array<{ method: string; url: string; body?: Record<string, unknown> }> = [];
+  const mockCloudServer = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c) => chunks.push(c as Buffer));
+    req.on('end', () => {
+      const rawBody = Buffer.concat(chunks).toString('utf8');
+      let parsedBody: Record<string, unknown> | undefined;
+      if (rawBody) {
+        try {
+          parsedBody = JSON.parse(rawBody) as Record<string, unknown>;
+        } catch {
+          // ignore non-json
+        }
+      }
+      receivedRequests.push({
+        method: req.method || 'GET',
+        url: req.url || '/',
+        body: parsedBody
+      });
+
+      res.setHeader('Content-Type', 'application/json');
+      if (req.method === 'GET' && req.url === '/gpu-types') {
+        res.end(
+          JSON.stringify({
+            data: [
+              { gpu_type: 'RTX_4090', vram_gb: 24, min_price_per_hour: 0.39, available: true },
+              { gpu_type: 'L4', vram_gb: 24, min_price_per_hour: 0.29, available: true }
+            ]
+          })
+        );
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/instances') {
+        res.statusCode = 202;
+        res.end(
+          JSON.stringify({
+            id: 'gpuai-live-8899',
+            price_per_hour: 0.35,
+            connection: {
+              app_url: 'https://gpuai-live-8899.apps.gpu.ai',
+              hostname: '198.51.100.42'
+            }
+          })
+        );
+        return;
+      }
+      if (req.method === 'DELETE' && req.url?.startsWith('/instances/')) {
+        res.end(JSON.stringify({ deleted: true }));
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/apps/rivera-cpu/machines') {
+        res.end(JSON.stringify([{ id: 'fly-m1' }, { id: 'fly-m2' }]));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/apps/rivera-cpu/machines') {
+        res.end(JSON.stringify({ id: 'fly-live-42', region: 'ord' }));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/apps/rivera-cpu/machines/fly-live-42/stop') {
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.method === 'DELETE' && req.url?.startsWith('/apps/rivera-cpu/machines/fly-live-42')) {
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: 'not found' }));
+    });
+  });
+
+  await new Promise<void>((resolve) => mockCloudServer.listen(0, '127.0.0.1', resolve));
+  const mockCloudPort = (mockCloudServer.address() as AddressInfo).port;
+  const mockCloudBase = `http://127.0.0.1:${mockCloudPort}`;
+
+  // 2. Local TCP server simulating Home PC Sunshine host on port 47989
+  const mockSunshineTcp = net.createServer((socket) => {
+    socket.end();
+  });
+  await new Promise<void>((resolve) => mockSunshineTcp.listen(0, '127.0.0.1', resolve));
+  const mockSunshinePort = (mockSunshineTcp.address() as AddressInfo).port;
+
+  try {
+    await withServer(async ({ baseUrl: base, statePath, secretsPath }) => {
+      const rawGpuKey = 'gpu_secret_live_key_998877665544';
+      const rawFlyToken = 'FlyV1_secret_machine_token_1122334455';
+      const rawSunshinePin = '7419';
+
+      // Initial GET /api/v1/cloud/providers
+      const initCloudRes = await fetch(`${base}/api/v1/cloud/providers`);
+      assert.equal(initCloudRes.status, 200);
+      const initCloud = (await initCloudRes.json()) as {
+        state: {
+          preferHomelabFirst: boolean;
+          autoTerminateMinutes: number;
+          providers: Record<string, { liveMode: boolean }>;
+        };
+        providers: Array<{ id: string }>;
+      };
+      assert.equal(initCloud.state.preferHomelabFirst, true);
+      assert.equal(initCloud.state.autoTerminateMinutes, 30);
+      assert.equal(initCloud.providers.length, 4);
+      assert.equal(initCloud.state.providers.gpuai.liveMode, false);
+
+      // Reject unknown provider & invalid endpoint URL
+      const badProvRes = await fetch(`${base}/api/v1/cloud/providers/invalid-cloud`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ liveMode: true })
+      });
+      assert.equal(badProvRes.status, 400);
+
+      const badUrlRes = await fetch(`${base}/api/v1/cloud/providers/gpuai`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ endpoint: 'javascript:alert(1)' })
+      });
+      assert.equal(badUrlRes.status, 400);
+
+      // Save GPU.ai key + custom endpoint + L4 GPU + liveMode=true
+      const saveGpuRes = await fetch(`${base}/api/v1/cloud/providers/gpuai`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          credential: rawGpuKey,
+          endpoint: mockCloudBase,
+          gpuType: 'l4',
+          maxPricePerHourUsd: 0.45,
+          liveMode: true
+        })
+      });
+      assert.equal(saveGpuRes.status, 200);
+      const saveGpuBody = (await saveGpuRes.json()) as {
+        provider: { configured: boolean; maskedCredential?: string; gpuType?: string; liveMode: boolean };
+      };
+      assert.equal(saveGpuBody.provider.configured, true);
+      assert.equal(saveGpuBody.provider.gpuType, 'l4');
+      assert.equal(saveGpuBody.provider.liveMode, true);
+      assert.ok(saveGpuBody.provider.maskedCredential?.includes('...'));
+      assert.ok(!JSON.stringify(saveGpuBody).includes(rawGpuKey));
+
+      // Save Fly.io token + appName + mock endpoint + liveMode=true
+      const saveFlyRes = await fetch(`${base}/api/v1/cloud/providers/fly`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          credential: rawFlyToken,
+          endpoint: mockCloudBase,
+          appName: 'rivera-cpu',
+          region: 'ord',
+          liveMode: true
+        })
+      });
+      assert.equal(saveFlyRes.status, 200);
+      const saveFlyText = await saveFlyRes.text();
+      assert.ok(!saveFlyText.includes(rawFlyToken));
+
+      // Verify NO raw secrets ever appear in GET routes or state.json, and secrets.json is 0o600
+      const cloudGetText = await fetch(`${base}/api/v1/cloud/providers`).then((r) => r.text());
+      const bootstrapText = await fetch(`${base}/api/v1/bootstrap`).then((r) => r.text());
+      const overviewText = await fetch(`${base}/api/v1/parent/overview`).then((r) => r.text());
+      const stateDiskText = fs.readFileSync(statePath, 'utf-8');
+      for (const blob of [cloudGetText, bootstrapText, overviewText, stateDiskText]) {
+        assert.ok(!blob.includes(rawGpuKey));
+        assert.ok(!blob.includes(rawFlyToken));
+      }
+      assert.equal(fs.statSync(secretsPath).mode & 0o777, 0o600);
+
+      // Test GPU.ai connection probe against mock endpoint
+      const testGpuRes = await fetch(`${base}/api/v1/cloud/providers/gpuai/test`, { method: 'POST' });
+      assert.equal(testGpuRes.status, 200);
+      const testGpu = (await testGpuRes.json()) as {
+        ok: boolean;
+        reachable: boolean;
+        mode: string;
+        details?: { gpuCount?: number };
+        provider: { lastTestOk?: boolean; lastTestedAt?: string };
+      };
+      assert.equal(testGpu.ok, true);
+      assert.equal(testGpu.reachable, true);
+      assert.equal(testGpu.mode, 'live');
+      assert.equal(testGpu.details?.gpuCount, 2);
+      assert.equal(testGpu.provider.lastTestOk, true);
+      assert.ok(testGpu.provider.lastTestedAt);
+
+      // Test Fly.io connection probe against mock endpoint
+      const testFlyRes = await fetch(`${base}/api/v1/cloud/providers/fly/test`, { method: 'POST' });
+      assert.equal(testFlyRes.status, 200);
+      const testFly = (await testFlyRes.json()) as {
+        ok: boolean;
+        reachable: boolean;
+        details?: { machineCount?: number };
+      };
+      assert.equal(testFly.ok, true);
+      assert.equal(testFly.reachable, true);
+      assert.equal(testFly.details?.machineCount, 2);
+
+      // Launch live Fly.io Linux CPU session -> returns live https://rivera-cpu.fly.dev URL & cleans up on terminate
+      const flyLaunchRes = await fetch(`${base}/api/v1/sessions/launch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kidId: 'kid-maya', appId: 'scratch-lab' })
+      });
+      assert.equal(flyLaunchRes.status, 201);
+      const flyLaunch = (await flyLaunchRes.json()) as {
+        session: {
+          id: string;
+          providerId: string;
+          providerInstanceId: string;
+          streamEndpoint?: { url?: string; mode: string };
+        };
+      };
+      assert.equal(flyLaunch.session.providerId, 'fly');
+      assert.equal(flyLaunch.session.providerInstanceId, 'fly-live-42');
+      assert.equal(flyLaunch.session.streamEndpoint?.url, 'https://rivera-cpu.fly.dev');
+      assert.equal(flyLaunch.session.streamEndpoint?.mode, 'live');
+
+      const flyPayload = (await fetch(
+        `${base}/api/v1/sessions/${flyLaunch.session.id}/launch-payload`
+      ).then((r) => r.json())) as HarnessStreamLaunchPayload;
+      assert.equal(flyPayload.liveStreamUrl, 'https://rivera-cpu.fly.dev');
+      assert.equal(flyPayload.protocol, 'webrtc-selkies');
+
+      await fetch(`${base}/api/v1/sessions/${flyLaunch.session.id}/terminate`, { method: 'POST' });
+      assert.ok(
+        receivedRequests.some((r) => r.method === 'DELETE' && r.url.includes('/machines/fly-live-42'))
+      );
+
+      // Launch live GPU.ai Minecraft session -> hits POST /instances with L4 + PEPPER_WG_CONFIG_B64
+      const gpuLaunchRes = await fetch(`${base}/api/v1/sessions/launch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kidId: 'kid-maya', appId: 'minecraft-shaders' })
+      });
+      assert.equal(gpuLaunchRes.status, 201);
+      const gpuLaunch = (await gpuLaunchRes.json()) as {
+        session: { id: string; providerId: string; providerInstanceId: string };
+      };
+      assert.equal(gpuLaunch.session.providerId, 'gpuai');
+      assert.equal(gpuLaunch.session.providerInstanceId, 'gpuai-live-8899');
+      const gpuPostReq = receivedRequests.find((r) => r.method === 'POST' && r.url === '/instances');
+      assert.ok(gpuPostReq);
+      assert.equal(gpuPostReq?.body?.gpu_type, 'L4');
+      assert.ok(
+        (gpuPostReq?.body?.env as Record<string, string> | undefined)?.PEPPER_WG_CONFIG_B64
+      );
+
+      // Verify GET /api/v1/sessions/:id/launch-payload returns valid wgConfigB64 + H.264 VA-API payload
+      const gpuPayloadRes = await fetch(
+        `${base}/api/v1/sessions/${gpuLaunch.session.id}/launch-payload`
+      );
+      assert.equal(gpuPayloadRes.status, 200);
+      const gpuPayload = (await gpuPayloadRes.json()) as HarnessStreamLaunchPayload;
+      assert.equal(gpuPayload.sessionId, gpuLaunch.session.id);
+      assert.equal(gpuPayload.protocol, 'moonlight-wireguard');
+      assert.equal(gpuPayload.host, '198.51.100.42');
+      assert.equal(gpuPayload.port, 47989);
+      assert.equal(gpuPayload.codec, 'h264');
+      assert.equal(gpuPayload.fps, 60);
+      assert.equal(gpuPayload.resolution, '1280x720');
+      assert.equal(gpuPayload.bitrateKbps, 12000);
+      assert.equal(gpuPayload.hwaccel, 'vaapi');
+      assert.ok(gpuPayload.wgConfigB64);
+      const decodedWg = Buffer.from(gpuPayload.wgConfigB64!, 'base64').toString('utf8');
+      assert.ok(decodedWg.includes('[Interface]'));
+      assert.ok(decodedWg.includes('[Peer]'));
+
+      await fetch(`${base}/api/v1/sessions/${gpuLaunch.session.id}/terminate`, { method: 'POST' });
+      assert.ok(
+        receivedRequests.some((r) => r.method === 'DELETE' && r.url === '/instances/gpuai-live-8899')
+      );
+
+      // Configure live Homelab Sunshine host + test real TCP reachability + verify preferHomelabFirst routing
+      const saveHomelabRes = await fetch(`${base}/api/v1/cloud/providers/homelab`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: true,
+          liveMode: true,
+          endpoint: `127.0.0.1:${mockSunshinePort}`,
+          credential: rawSunshinePin
+        })
+      });
+      assert.equal(saveHomelabRes.status, 200);
+      const saveHomelabText = await saveHomelabRes.text();
+      assert.ok(!saveHomelabText.includes(rawSunshinePin));
+      assert.ok(!fs.readFileSync(statePath, 'utf-8').includes(rawSunshinePin));
+
+      const testHomelabRes = await fetch(`${base}/api/v1/cloud/providers/homelab/test`, {
+        method: 'POST'
+      });
+      assert.equal(testHomelabRes.status, 200);
+      const testHomelab = (await testHomelabRes.json()) as {
+        ok: boolean;
+        reachable: boolean;
+        details?: { protocol?: string; port?: number };
+      };
+      assert.equal(testHomelab.ok, true);
+      assert.equal(testHomelab.reachable, true);
+      assert.equal(testHomelab.details?.protocol, 'tcp-sunshine');
+      assert.equal(testHomelab.details?.port, mockSunshinePort);
+
+      // Update global cloud settings
+      const settingsRes = await fetch(`${base}/api/v1/cloud/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ preferHomelabFirst: true, autoTerminateMinutes: 15 })
+      });
+      assert.equal(settingsRes.status, 200);
+      const settingsData = (await settingsRes.json()) as {
+        preferHomelabFirst: boolean;
+        autoTerminateMinutes: number;
+      };
+      assert.equal(settingsData.preferHomelabFirst, true);
+      assert.equal(settingsData.autoTerminateMinutes, 15);
+
+      // With preferHomelabFirst=true & live Homelab, Minecraft routes to Homelab at $0/hr instead of GPU.ai!
+      const homelabLaunch = (await fetch(`${base}/api/v1/sessions/launch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kidId: 'kid-maya', appId: 'minecraft-shaders' })
+      }).then((r) => r.json())) as {
+        session: { id: string; providerId: string; costPerHourUsd: number };
+      };
+      assert.equal(homelabLaunch.session.providerId, 'homelab');
+      assert.equal(homelabLaunch.session.costPerHourUsd, 0);
+
+      const homelabPayload = (await fetch(
+        `${base}/api/v1/sessions/${homelabLaunch.session.id}/launch-payload`
+      ).then((r) => r.json())) as HarnessStreamLaunchPayload;
+      assert.equal(homelabPayload.host, '127.0.0.1');
+      assert.equal(homelabPayload.port, mockSunshinePort);
+      assert.equal(homelabPayload.sunshinePin, rawSunshinePin);
+      assert.ok(homelabPayload.wgConfigB64);
+      await fetch(`${base}/api/v1/sessions/${homelabLaunch.session.id}/terminate`, { method: 'POST' });
+
+      // Clear Fly credential cleanly
+      const clearFlyRes = await fetch(`${base}/api/v1/cloud/providers/fly`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clearCredential: true, liveMode: false })
+      });
+      assert.equal(clearFlyRes.status, 200);
+      const clearedFly = (await clearFlyRes.json()) as {
+        provider: { configured: boolean; maskedCredential?: string };
+      };
+      assert.equal(clearedFly.provider.configured, false);
+      assert.equal(clearedFly.provider.maskedCredential, undefined);
+
+      // Shut down mock Sunshine listener and verify TCP probe reports unreachable cleanly
+      await new Promise<void>((resolve) => mockSunshineTcp.close(() => resolve()));
+      const failHomelabRes = await fetch(`${base}/api/v1/cloud/providers/homelab/test`, {
+        method: 'POST'
+      });
+      const failHomelab = (await failHomelabRes.json()) as { ok: boolean; reachable: boolean };
+      assert.equal(failHomelab.ok, false);
+      assert.equal(failHomelab.reachable, false);
+    });
+  } finally {
+    await new Promise<void>((resolve) => mockCloudServer.close(() => resolve()));
+    if (mockSunshineTcp.listening) {
+      await new Promise<void>((resolve) => mockSunshineTcp.close(() => resolve()));
+    }
+  }
+});
+
+test('supports household branding customization, kid profile editing, quiet-hours bedtime enforcement, and profile delete protection', async () => {
+  await withServer(async ({ baseUrl: base, statePath }) => {
+    // 1. GET default branding
+    const initBrand = (await fetch(`${base}/api/v1/parent/branding`).then((r) => r.json())) as {
+      householdName: string;
+      branding: { consoleTitle: string; mascotName: string; accentColor: string };
+      presets: Array<{ id: string }>;
+    };
+    assert.equal(initBrand.branding.consoleTitle, 'PepperAi');
+    assert.equal(initBrand.branding.mascotName, 'Pepper');
+    assert.equal(initBrand.presets.length, 5);
+
+    // 2. PUT branding updates + verify normalization, persistence, and handshake/bootstrap propagation
+    const updateBrandRes = await fetch(`${base}/api/v1/parent/branding`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        householdName: 'Lopez Family Arcade',
+        consoleTitle: 'RocketBox',
+        tagline: 'Safe Home Cloud Console',
+        mascotName: 'Sparky',
+        accentColor: '#2563eb',
+        secondaryColor: '#f59e0b',
+        welcomeMessage: 'Pick your pilot badge to launch!'
+      })
+    });
+    assert.equal(updateBrandRes.status, 200);
+    const updatedBrand = (await updateBrandRes.json()) as {
+      householdName: string;
+      branding: {
+        consoleTitle: string;
+        mascotName: string;
+        accentColor: string;
+        secondaryColor: string;
+      };
+    };
+    assert.equal(updatedBrand.householdName, 'Lopez Family Arcade');
+    assert.equal(updatedBrand.branding.consoleTitle, 'RocketBox');
+    assert.equal(updatedBrand.branding.mascotName, 'Sparky');
+    assert.equal(updatedBrand.branding.accentColor, '#2563EB');
+    assert.equal(updatedBrand.branding.secondaryColor, '#F59E0B');
+
+    // Sanitization guard: blank consoleTitle / invalid hex color should keep existing valid values
+    const sanitizeRes = await fetch(`${base}/api/v1/parent/branding`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        consoleTitle: '   ',
+        mascotName: '',
+        accentColor: 'javascript:alert(1)'
+      })
+    });
+    assert.equal(sanitizeRes.status, 200);
+    const sanitized = (await sanitizeRes.json()) as {
+      branding: { consoleTitle: string; mascotName: string; accentColor: string };
+    };
+    assert.equal(sanitized.branding.consoleTitle, 'RocketBox');
+    assert.equal(sanitized.branding.mascotName, 'Sparky');
+    assert.equal(sanitized.branding.accentColor, '#2563EB');
+
+    // Verify branding persisted to disk and returned in bootstrap & device-handshake
+    const stateDisk = JSON.parse(fs.readFileSync(statePath, 'utf-8')) as {
+      name: string;
+      branding: { consoleTitle: string };
+    };
+    assert.equal(stateDisk.name, 'Lopez Family Arcade');
+    assert.equal(stateDisk.branding.consoleTitle, 'RocketBox');
+
+    const handshake = (await fetch(`${base}/api/v1/auth/device-handshake`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: 'dev-lenovo-80tj' })
+    }).then((r) => r.json())) as {
+      branding: { consoleTitle: string };
+      household: { name: string; branding: { mascotName: string } };
+    };
+    assert.equal(handshake.branding.consoleTitle, 'RocketBox');
+    assert.equal(handshake.household.name, 'Lopez Family Arcade');
+    assert.equal(handshake.household.branding.mascotName, 'Sparky');
+
+    // 3. Edit Kid Profile (PIN, pinnedAppIds, schedule) via PUT /api/v1/parent/profiles/:kidId
+    const curHour = new Date().getHours();
+    const quietStart = (curHour + 2) % 24;
+    const quietEnd = (curHour + 4) % 24;
+
+    const editRes = await fetch(`${base}/api/v1/parent/profiles/kid-maya`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Maya Star',
+        age: 8,
+        pinSymbols: ['star', 'circle', 'square', 'triangle'],
+        pinnedAppIds: ['story-studio', 'pixel-sketch'],
+        schedule: {
+          enabled: true,
+          startHour: quietStart,
+          endHour: quietEnd,
+          weekendBonusMinutes: 45
+        }
+      })
+    });
+    assert.equal(editRes.status, 200);
+    const edited = (await editRes.json()) as {
+      profile: {
+        name: string;
+        age: number;
+        pinnedAppIds?: string[];
+        schedule?: { enabled: boolean; startHour: number; endHour: number };
+      };
+    };
+    assert.equal(edited.profile.name, 'Maya Star');
+    assert.equal(edited.profile.age, 8);
+    assert.deepEqual(edited.profile.pinnedAppIds, ['story-studio', 'pixel-sketch']);
+    assert.equal(edited.profile.schedule?.enabled, true);
+
+    // Old PIN fails; new PIN succeeds
+    const oldPinRes = await fetch(`${base}/api/v1/auth/kid-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kidId: 'kid-maya', pin: ['triangle', 'triangle', 'circle', 'circle'] })
+    });
+    assert.equal(oldPinRes.status, 401);
+
+    const newPinRes = await fetch(`${base}/api/v1/auth/kid-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kidId: 'kid-maya', pin: ['star', 'circle', 'square', 'triangle'] })
+    });
+    assert.equal(newPinRes.status, 200);
+
+    // 4. Quiet-Hours bedtime enforcement blocks launch outside schedule window
+    const quietBlockedRes = await fetch(`${base}/api/v1/sessions/launch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kidId: 'kid-maya', appId: 'pixel-sketch' })
+    });
+    assert.equal(quietBlockedRes.status, 403);
+    const quietBlocked = (await quietBlockedRes.json()) as {
+      safety: { allowed: boolean; flaggedCategory?: string };
+    };
+    assert.equal(quietBlocked.safety.allowed, false);
+    assert.equal(quietBlocked.safety.flaggedCategory, 'bedtime');
+
+    // Open schedule window (0..24) -> launch succeeds
+    await fetch(`${base}/api/v1/parent/profiles/kid-maya`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        schedule: { enabled: true, startHour: 0, endHour: 24, weekendBonusMinutes: 30 }
+      })
+    });
+    const openLaunchRes = await fetch(`${base}/api/v1/sessions/launch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kidId: 'kid-maya', appId: 'pixel-sketch' })
+    });
+    assert.equal(openLaunchRes.status, 201);
+    const openLaunch = (await openLaunchRes.json()) as { session: { id: string } };
+    await fetch(`${base}/api/v1/sessions/${openLaunch.session.id}/terminate`, { method: 'POST' });
+
+    // 5. Profile Delete + Last-Kid-Profile Protection + Parent Protection
+    const delParentRes = await fetch(`${base}/api/v1/parent/profiles/parent-alex`, {
+      method: 'DELETE'
+    });
+    assert.equal(delParentRes.status, 400);
+
+    const delLeoRes = await fetch(`${base}/api/v1/parent/profiles/kid-leo`, {
+      method: 'DELETE'
+    });
+    assert.equal(delLeoRes.status, 200);
+    const delLeo = (await delLeoRes.json()) as {
+      deleted: boolean;
+      kidId: string;
+      profiles: Array<{ id: string }>;
+    };
+    assert.equal(delLeo.deleted, true);
+    assert.equal(delLeo.kidId, 'kid-leo');
+    assert.equal(delLeo.profiles.some((p) => p.id === 'kid-leo'), false);
+
+    // Maya is now the last remaining kid profile -> deletion MUST be rejected with 400
+    const delLastKidRes = await fetch(`${base}/api/v1/parent/profiles/kid-maya`, {
+      method: 'DELETE'
+    });
+    assert.equal(delLastKidRes.status, 400);
+
+    // Missing profile -> 404
+    const delMissingRes = await fetch(`${base}/api/v1/parent/profiles/kid-does-not-exist`, {
+      method: 'DELETE'
+    });
+    assert.equal(delMissingRes.status, 404);
+  });
+});
+
+test('migrates v0.2 state.json cleanly into v0.3 schema with default branding and cloudProviders', async () => {
+  const prevSandbox = process.env.PEPPER_GPUAI_SANDBOX;
+  process.env.PEPPER_GPUAI_SANDBOX = 'false';
+
+  const legacyV02State = {
+    id: 'house-v02',
+    name: 'v0.2 Family Console',
+    pairingCode: 'PEP-202',
+    monthlyBudgetCapUsd: 35,
+    monthlySpendUsd: 4.25,
+    llmProvider: 'gemini',
+    profiles: [
+      {
+        id: 'kid-sam',
+        name: 'Sam',
+        age: 10,
+        ageTier: 'builder',
+        avatarEmoji: '🚀',
+        avatarColor: '#0EA5A4',
+        pin: ['triangle', 'circle', 'square', 'star'],
+        dailyLimitMinutes: 100,
+        usedMinutesToday: 12,
+        bedtimeHour: 21,
+        approvedAppIds: ['pixel-sketch'],
+        blockedAppIds: [],
+        favoriteTheme: 'ocean-forge'
+      },
+      {
+        id: 'parent-alex',
+        name: 'Alex (Parent)',
+        age: 39,
+        ageTier: 'parent',
+        avatarEmoji: '🛡️',
+        avatarColor: '#1E293B',
+        pin: ['triangle', 'circle', 'square', 'star'],
+        dailyLimitMinutes: 999,
+        usedMinutesToday: 0,
+        bedtimeHour: 24,
+        approvedAppIds: [],
+        blockedAppIds: [],
+        favoriteTheme: 'studio-slate'
+      }
+    ],
+    devices: [],
+    pendingApprovals: [],
+    activeSessions: [],
+    activityLog: [],
+    installedApps: [
+      {
+        id: 'custom-v02-app',
+        title: 'Custom v0.2 Web App',
+        tagline: 'Preserved across migration',
+        category: 'learn',
+        computeTier: 'tier0-local',
+        guestOs: 'none',
+        streamProtocol: 'local-ram',
+        minAgeTier: 'explorer',
+        requiresParentApproval: false,
+        estimatedCostPerHourUsd: 0,
+        requiredModules: [],
+        accentColor: '#10B981',
+        badgeLabel: 'Web App',
+        controllerSupport: 'partial',
+        warmupTopic: 'coding',
+        keywords: ['custom'],
+        isCustomInstalled: true,
+        webAppUrl: 'https://example.org'
+      }
+    ],
+    aiProviders: {
+      activeProvider: 'gemini',
+      providers: {
+        gemini: { configured: false, model: 'gemini-2.5-flash' }
+      }
+    },
+    miniBrowserBookmarks: [
+      {
+        id: 'bm-custom-v02',
+        title: 'My Custom Portal',
+        url: 'https://portal.example.org',
+        category: 'custom',
+        description: 'Preserved bookmark',
+        isCustom: true
+      }
+    ],
+    vaultConfigured: false
+  };
+
+  try {
+    await withServer(
+      async ({ baseUrl: base }) => {
+        const boot = (await fetch(`${base}/api/v1/bootstrap`).then((r) => r.json())) as {
+          household: {
+            id: string;
+            name: string;
+            branding: { consoleTitle: string; mascotName: string; accentColor: string };
+            cloudProviders: {
+              preferHomelabFirst: boolean;
+              autoTerminateMinutes: number;
+              providers: Record<string, { liveMode: boolean; enabled: boolean }>;
+            };
+            installedApps: Array<{ id: string }>;
+          };
+          branding: { consoleTitle: string };
+          cloudProviders: { providers: Record<string, { liveMode: boolean }> };
+        };
+
+        assert.equal(boot.household.id, 'house-v02');
+        assert.equal(boot.household.name, 'v0.2 Family Console');
+        assert.equal(boot.household.installedApps[0]?.id, 'custom-v02-app');
+        assert.equal(boot.household.branding.consoleTitle, 'PepperAi');
+        assert.equal(boot.household.branding.mascotName, 'Pepper');
+        assert.equal(boot.household.branding.accentColor, '#FF6B35');
+        assert.equal(boot.branding.consoleTitle, 'PepperAi');
+        assert.equal(boot.household.cloudProviders.preferHomelabFirst, true);
+        assert.equal(boot.household.cloudProviders.autoTerminateMinutes, 30);
+        assert.deepEqual(
+          Object.keys(boot.household.cloudProviders.providers).sort(),
+          ['fly', 'gpuai', 'homelab', 'windows-gpu']
+        );
+        // PEPPER_GPUAI_SANDBOX=false env toggle activates GPU.ai liveMode on migrated v0.2 state!
+        assert.equal(boot.household.cloudProviders.providers.gpuai.liveMode, true);
+        assert.equal(boot.cloudProviders.providers.fly.liveMode, false);
+      },
+      { preSeedState: legacyV02State }
+    );
+  } finally {
+    if (prevSandbox === undefined) {
+      delete process.env.PEPPER_GPUAI_SANDBOX;
+    } else {
+      process.env.PEPPER_GPUAI_SANDBOX = prevSandbox;
+    }
+  }
+});
+
+test('sanitizes all moonlight-wireguard catalog app titles to satisfy pepper-harnessd validate_app_title', async () => {
+  // Exact disallowed character set from packages/harness-daemon/src/launcher.rs::validate_app_title
+  const disallowedPattern = /[;|&$`()<>\\"'{}[\]!*?~\x00-\x1f\x7f]/;
+  const moonlightItems = [...PEPPER_CATALOG, ...CURATED_STORE_APPS].filter(
+    (item) => item.streamProtocol === 'moonlight-wireguard'
+  );
+  assert.ok(moonlightItems.length >= 6);
+
+  for (const item of moonlightItems) {
+    const sanitized = sanitizeMoonlightAppTitle(item.title);
+    assert.ok(sanitized.length > 0 && sanitized.length <= 128, `Invalid length for ${item.id}: "${sanitized}"`);
+    assert.ok(!sanitized.startsWith('-'), `Leading hyphen for ${item.id}: "${sanitized}"`);
+    assert.equal(disallowedPattern.test(sanitized), false, `Disallowed char in ${item.id}: "${sanitized}"`);
+  }
+
+  // Spot-check the 4 titles with & or () plus edge cases
+  assert.equal(sanitizeMoonlightAppTitle('3D Character & World Forge'), '3D Character and World Forge');
+  assert.equal(sanitizeMoonlightAppTitle('Roblox Studio & Worlds'), 'Roblox Studio and Worlds');
+  assert.equal(sanitizeMoonlightAppTitle('Stardew Valley (Steam)'), 'Stardew Valley Steam');
+  assert.equal(sanitizeMoonlightAppTitle('Roblox Player (Winget)'), 'Roblox Player Winget');
+  assert.equal(sanitizeMoonlightAppTitle('---$bad;title()'), 'bad title');
+  assert.equal(sanitizeMoonlightAppTitle('()&'), 'and');
+  assert.equal(sanitizeMoonlightAppTitle('() ; |'), 'Desktop');
+
+  // End-to-end launch-payload verification for apps whose titles contain &
+  await withServer(async ({ baseUrl: base }) => {
+    for (const appId of ['blender-3d-maker', 'roblox-windows-gpu']) {
+      const launchRes = await fetch(`${base}/api/v1/sessions/launch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kidId: 'parent-alex', appId })
+      });
+      assert.equal(launchRes.status, 201);
+      const { session } = (await launchRes.json()) as { session: { id: string } };
+      const payload = (await fetch(`${base}/api/v1/sessions/${session.id}/launch-payload`).then((r) =>
+        r.json()
+      )) as HarnessStreamLaunchPayload;
+      assert.equal(disallowedPattern.test(payload.appTitle), false);
+      assert.ok(!payload.appTitle.startsWith('-'));
+      assert.ok(payload.appTitle.includes('and'));
+      await fetch(`${base}/api/v1/sessions/${session.id}/terminate`, { method: 'POST' });
+    }
+  });
 });
