@@ -1,23 +1,38 @@
 import { useCallback, useEffect, useState } from 'react';
-import { AI_PROVIDER_META, type AiProvidersState } from '@pepperai/shared';
+import {
+  AI_PROVIDER_META,
+  CLOUD_PROVIDER_IDS,
+  createDefaultCloudProvidersState,
+  createDefaultHouseholdBranding,
+  type AiProvidersState,
+  type CloudProvidersState,
+  type HouseholdBranding
+} from '@pepperai/shared';
 import { pepperApi, type ParentOverviewResponse } from '../api/client';
+import { formatHour12 } from '../utils/branding';
 import { AiAccountsPanel } from './AiAccountsPanel';
+import { CloudProvidersPanel } from './CloudProvidersPanel';
+import { FamilyBrandingPanel } from './FamilyBrandingPanel';
 import { MiniBrowserModal } from './MiniBrowserModal';
 import { StoreInstaller } from './StoreInstaller';
 
-export type ParentTab = 'overview' | 'ai' | 'store' | 'browser';
+export type ParentTab = 'overview' | 'ai' | 'cloud' | 'store' | 'family' | 'browser';
 
 interface ParentDashboardProps {
   initialTab?: ParentTab;
+  branding?: HouseholdBranding;
   onBackToConsole: () => void;
   onAiStateChanged?: (state: AiProvidersState) => void;
+  onBrandingChanged?: (branding: HouseholdBranding, householdName?: string) => void;
   onOpenMiniBrowserModal: (url: string) => void;
 }
 
 export function ParentDashboard({
   initialTab = 'overview',
+  branding,
   onBackToConsole,
   onAiStateChanged,
+  onBrandingChanged,
   onOpenMiniBrowserModal
 }: ParentDashboardProps) {
   const [activeTab, setActiveTab] = useState<ParentTab>(initialTab);
@@ -40,14 +55,68 @@ export function ParentDashboard({
       if (overview.household.aiProviders) {
         onAiStateChanged?.(overview.household.aiProviders);
       }
+      const resolvedBranding = overview.branding ?? overview.household.branding;
+      if (resolvedBranding) {
+        onBrandingChanged?.(resolvedBranding, overview.household.name);
+      }
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Unable to load Parent Companion Dashboard.');
     }
-  }, [onAiStateChanged]);
+  }, [onAiStateChanged, onBrandingChanged]);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  const handleOpenMiniBrowserTab = useCallback(
+    (url: string) => {
+      setBrowserUrl(url);
+      onOpenMiniBrowserModal(url);
+    },
+    [onOpenMiniBrowserModal]
+  );
+
+  const handleAiPanelStateChanged = useCallback(
+    (nextState: AiProvidersState) => {
+      onAiStateChanged?.(nextState);
+      setData((prev) =>
+        prev ? { ...prev, household: { ...prev.household, aiProviders: nextState } } : prev
+      );
+    },
+    [onAiStateChanged]
+  );
+
+  const handleCloudPanelStateChanged = useCallback((nextCloud: CloudProvidersState) => {
+    setData((prev) =>
+      prev
+        ? {
+            ...prev,
+            cloudProviders: nextCloud,
+            household: { ...prev.household, cloudProviders: nextCloud }
+          }
+        : prev
+    );
+  }, []);
+
+  const handleBrandingPanelSaved = useCallback(
+    (nextBranding: HouseholdBranding, nextHouseholdName?: string) => {
+      onBrandingChanged?.(nextBranding, nextHouseholdName);
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              branding: nextBranding,
+              household: {
+                ...prev.household,
+                name: nextHouseholdName || prev.household.name,
+                branding: nextBranding
+              }
+            }
+          : prev
+      );
+    },
+    [onBrandingChanged]
+  );
 
   if (loadError) {
     return (
@@ -76,7 +145,7 @@ export function ParentDashboard({
     );
   }
 
-  const { household, providers, gpuAiCatalog, liveCloudProvisioning } = data;
+  const { household, providers, gpuAiCatalog, liveCloudProvisioning, catalog } = data;
   const pending = household.pendingApprovals.filter((a) => a.status === 'pending');
   const liveSessions = household.activeSessions.filter((s) => s.status === 'streaming' || s.status === 'hydrating');
   const spendPct = Math.min(
@@ -86,6 +155,12 @@ export function ParentDashboard({
   const installedCount = household.installedApps?.length ?? 0;
   const activeAiId = household.aiProviders?.activeProvider ?? 'kid-safe-engine';
   const activeAiMeta = AI_PROVIDER_META[activeAiId];
+  const cloudProvidersState: CloudProvidersState =
+    data.cloudProviders ?? household.cloudProviders ?? createDefaultCloudProvidersState();
+  const liveCloudCount = CLOUD_PROVIDER_IDS.filter((id) => cloudProvidersState.providers[id]?.liveMode).length;
+  const kidProfiles = household.profiles.filter((p) => p.ageTier !== 'parent');
+  const activeBranding =
+    branding ?? data.branding ?? household.branding ?? createDefaultHouseholdBranding();
 
   const handleApproval = async (id: string, decision: 'approved' | 'denied', isInstall: boolean) => {
     const res = await pepperApi.resolveApproval(id, decision);
@@ -122,10 +197,10 @@ export function ParentDashboard({
       <div className="section-header">
         <div>
           <span style={{ fontWeight: 800, fontSize: '0.8rem', color: 'var(--teal)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-            Parent Companion Portal
+            Parent Companion Portal • {activeBranding.consoleTitle}
           </span>
-          <h1 className="section-title" style={{ fontSize: '1.85rem' }}>
-            {household.name} — Controls, AI Brains &amp; App Store
+          <h1 className="section-title" style={{ fontSize: '1.82rem' }}>
+            {household.name} — Controls, Cloud Streaming &amp; Family Studio
           </h1>
         </div>
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
@@ -142,7 +217,7 @@ export function ParentDashboard({
         </div>
       </div>
 
-      {/* Organized 4-Tab Parent Navigation Bar */}
+      {/* Organized 6-Tab Parent Navigation Bar (zero-wrap at 1280px, clean wrap below) */}
       <nav className="parent-nav-tabs" role="tablist" aria-label="Parent Portal Sections">
         <button
           id="parent-tab-overview"
@@ -169,6 +244,21 @@ export function ParentDashboard({
         </button>
 
         <button
+          id="parent-tab-cloud"
+          role="tab"
+          aria-selected={activeTab === 'cloud'}
+          className={`parent-nav-tab ${activeTab === 'cloud' ? 'active' : ''}`}
+          onClick={() => setActiveTab('cloud')}
+        >
+          <span>☁️ Cloud &amp; Streaming</span>
+          <span
+            className={`nav-count-badge ${liveCloudCount > 0 ? 'nav-count-green' : ''}`}
+          >
+            {liveCloudCount > 0 ? `${liveCloudCount} Live` : 'Sandbox'}
+          </span>
+        </button>
+
+        <button
           id="parent-tab-store"
           role="tab"
           aria-selected={activeTab === 'store'}
@@ -177,6 +267,17 @@ export function ParentDashboard({
         >
           <span>📦 App &amp; Repo Store</span>
           <span className="nav-count-badge">{installedCount}</span>
+        </button>
+
+        <button
+          id="parent-tab-family"
+          role="tab"
+          aria-selected={activeTab === 'family'}
+          className={`parent-nav-tab ${activeTab === 'family' ? 'active' : ''}`}
+          onClick={() => setActiveTab('family')}
+        >
+          <span>👨‍👩‍👧 Family &amp; Branding</span>
+          <span className="nav-count-badge">{kidProfiles.length}</span>
         </button>
 
         <button
@@ -347,50 +448,78 @@ export function ParentDashboard({
               <p style={{ fontSize: '0.88rem', color: 'var(--ink-secondary)', margin: '0 0 14px' }}>
                 When spend reaches the cap, active cloud VMs flush saves and auto-suspend while free Tier 0 Local apps stay playable.
               </p>
-              <button className={liveCloudProvisioning ? 'btn btn-danger' : 'btn btn-secondary'} onClick={() => void toggleLiveMode()}>
-                {liveCloudProvisioning ? '⚡ Live BYOK Cloud VMs: ON (Click for Sandbox)' : '🛡️ Safe Sandbox Mode: ON ($0 Demos)'}
-              </button>
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                <button className={liveCloudProvisioning ? 'btn btn-danger' : 'btn btn-secondary'} onClick={() => void toggleLiveMode()}>
+                  {liveCloudProvisioning ? '⚡ Live BYOK Cloud VMs: ON (Click for Sandbox)' : '🛡️ Safe Sandbox Mode: ON ($0 Demos)'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-teal"
+                  style={{ padding: '9px 14px', fontSize: '0.84rem' }}
+                  onClick={() => setActiveTab('cloud')}
+                >
+                  ☁️ Configure Cloud &amp; Homelab →
+                </button>
+              </div>
             </section>
 
-            {/* Kid Profiles & Playtime Limits */}
+            {/* Kid Profiles Quick Summary */}
             <section className="card-panel">
-              <h2 className="section-title" style={{ fontSize: '1.3rem', marginBottom: 14 }}>
-                Kid Profiles &amp; Playtime Limits
-              </h2>
+              <div className="section-header" style={{ marginBottom: 14 }}>
+                <h2 className="section-title" style={{ fontSize: '1.3rem' }}>
+                  Kid Profiles &amp; Playtime Limits
+                </h2>
+                <button
+                  type="button"
+                  className="inline-link-btn"
+                  style={{ fontSize: '0.82rem' }}
+                  onClick={() => setActiveTab('family')}
+                >
+                  Open Family &amp; Branding Studio →
+                </button>
+              </div>
               <div style={{ display: 'grid', gap: 12 }}>
-                {household.profiles
-                  .filter((p) => p.ageTier !== 'parent')
-                  .map((p) => (
-                    <div key={p.id} className="step-item" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-                      <div>
-                        <div style={{ fontWeight: 700 }}>
-                          {p.avatarEmoji} {p.name} (Age {p.age} • {p.ageTier})
-                        </div>
-                        <div style={{ fontSize: '0.82rem', color: 'var(--ink-secondary)' }}>
-                          {p.usedMinutesToday} / {p.dailyLimitMinutes} min today • Bedtime {p.bedtimeHour}:00
-                        </div>
+                {kidProfiles.map((p) => (
+                  <div key={p.id} className="step-item" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                    <div>
+                      <div style={{ fontWeight: 700 }}>
+                        {p.avatarEmoji} {p.name} (Age {p.age} • {p.ageTier})
                       </div>
-                      <button
-                        className="btn btn-secondary"
-                        style={{ padding: '7px 12px', fontSize: '0.8rem' }}
-                        onClick={async () => {
-                          await pepperApi.updateProfileLimits(p.id, { dailyLimitMinutes: p.dailyLimitMinutes + 15 });
-                          setNotice(`Added +15 bonus minutes for ${p.name}!`);
-                          await load();
-                        }}
-                      >
-                        +15m Bonus
-                      </button>
+                      <div style={{ fontSize: '0.82rem', color: 'var(--ink-secondary)' }}>
+                        {p.usedMinutesToday} / {p.dailyLimitMinutes} min today •{' '}
+                        {p.schedule?.enabled
+                          ? `🌙 ${formatHour12(p.schedule.startHour)}–${formatHour12(p.schedule.endHour)}`
+                          : `Bedtime ${formatHour12(p.bedtimeHour)}`}
+                      </div>
                     </div>
-                  ))}
+                    <button
+                      className="btn btn-secondary"
+                      style={{ padding: '7px 12px', fontSize: '0.8rem' }}
+                      onClick={async () => {
+                        await pepperApi.updateProfileLimits(p.id, { dailyLimitMinutes: p.dailyLimitMinutes + 15 });
+                        setNotice(`Added +15 bonus minutes for ${p.name}!`);
+                        await load();
+                      }}
+                    >
+                      +15m Bonus
+                    </button>
+                  </div>
+                ))}
               </div>
 
-              <AddKidInlineForm
-                onCreated={async (name) => {
-                  setNotice(`Created profile for ${name}! Default PIN: ▲ ● ■ ★`);
-                  await load();
-                }}
-              />
+              <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid var(--border-subtle)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: '0.82rem', color: 'var(--ink-secondary)' }}>
+                  Customize avatars, 4-symbol PINs, quiet hours, pinned favorites, and console theme.
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-teal"
+                  style={{ padding: '8px 14px', fontSize: '0.83rem' }}
+                  onClick={() => setActiveTab('family')}
+                >
+                  👨‍👩‍👧 Manage Profiles &amp; Branding →
+                </button>
+              </div>
             </section>
 
             {/* Active VM Sessions & Paired Devices */}
@@ -456,7 +585,17 @@ export function ParentDashboard({
               <h2 className="section-title" style={{ fontSize: '1.3rem' }}>
                 Multi-Cloud + Homelab VM Broker (BYOK)
               </h2>
-              <span className="status-chip">GPU.ai Catalog: {gpuAiCatalog.source}</span>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                <span className="status-chip">GPU.ai Catalog: {gpuAiCatalog.source}</span>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ padding: '6px 12px', fontSize: '0.8rem' }}
+                  onClick={() => setActiveTab('cloud')}
+                >
+                  Configure Keys &amp; Test →
+                </button>
+              </div>
             </div>
             <table className="table-clean">
               <thead>
@@ -480,7 +619,7 @@ export function ParentDashboard({
                     <td>{prov.supportsSuspendResume ? 'Yes' : 'Ephemeral + Cloud Saves'}</td>
                     <td>
                       <span className="status-chip">
-                        {prov.configured ? (prov.mode === 'live' ? 'Live Key' : 'Key Ready (Sandbox)') : 'Add Key in AI Tab / .env'}
+                        {prov.configured ? (prov.mode === 'live' ? '⚡ Live Mode' : '🛡️ Key Ready (Sandbox)') : 'Configure in Cloud Tab'}
                       </span>
                     </td>
                   </tr>
@@ -537,20 +676,21 @@ export function ParentDashboard({
       {activeTab === 'ai' && (
         <AiAccountsPanel
           mode="panel"
-          onOpenMiniBrowser={(url) => {
-            setBrowserUrl(url);
-            onOpenMiniBrowserModal(url);
-          }}
-          onAiStateChanged={(nextState) => {
-            onAiStateChanged?.(nextState);
-            setData((prev) =>
-              prev ? { ...prev, household: { ...prev.household, aiProviders: nextState } } : prev
-            );
-          }}
+          onOpenMiniBrowser={handleOpenMiniBrowserTab}
+          onAiStateChanged={handleAiPanelStateChanged}
         />
       )}
 
-      {/* TAB 3: App & Repo Store */}
+      {/* TAB 3: Cloud & Streaming */}
+      {activeTab === 'cloud' && (
+        <CloudProvidersPanel
+          initialState={cloudProvidersState}
+          onOpenMiniBrowser={handleOpenMiniBrowserTab}
+          onStateChanged={handleCloudPanelStateChanged}
+        />
+      )}
+
+      {/* TAB 4: App & Repo Store */}
       {activeTab === 'store' && (
         <StoreInstaller
           mode="panel"
@@ -558,8 +698,7 @@ export function ParentDashboard({
           onCatalogChanged={load}
           onLaunchApp={(app) => {
             if (app.webAppUrl) {
-              setBrowserUrl(app.webAppUrl);
-              onOpenMiniBrowserModal(app.webAppUrl);
+              handleOpenMiniBrowserTab(app.webAppUrl);
             } else {
               onBackToConsole();
             }
@@ -567,7 +706,19 @@ export function ParentDashboard({
         />
       )}
 
-      {/* TAB 4: Mini Browser & Vault */}
+      {/* TAB 5: Family & Branding */}
+      {activeTab === 'family' && (
+        <FamilyBrandingPanel
+          householdName={household.name}
+          branding={activeBranding}
+          profiles={household.profiles}
+          catalog={catalog}
+          onBrandingSaved={handleBrandingPanelSaved}
+          onProfilesChanged={load}
+        />
+      )}
+
+      {/* TAB 6: Mini Browser & Vault */}
       {activeTab === 'browser' && (
         <MiniBrowserModal
           mode="panel"
@@ -579,83 +730,5 @@ export function ParentDashboard({
         />
       )}
     </main>
-  );
-}
-
-function AddKidInlineForm({ onCreated }: { onCreated: (name: string) => Promise<void> }) {
-  const [name, setName] = useState('');
-  const [age, setAge] = useState('8');
-  const [emoji, setEmoji] = useState('🚀');
-  const [saving, setSaving] = useState(false);
-
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!name.trim() || saving) return;
-    setSaving(true);
-    try {
-      const numericAge = Math.max(4, Math.min(17, Number(age) || 8));
-      const ageTier = numericAge <= 8 ? 'explorer' : numericAge <= 12 ? 'builder' : 'teen';
-      await pepperApi.addKidProfile({
-        name: name.trim(),
-        age: numericAge,
-        ageTier,
-        avatarEmoji: emoji,
-        pin: ['triangle', 'circle', 'square', 'star']
-      });
-      const createdName = name.trim();
-      setName('');
-      await onCreated(createdName);
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return (
-    <form
-      onSubmit={(e) => void submit(e)}
-      style={{
-        marginTop: 14,
-        paddingTop: 14,
-        borderTop: '1px solid var(--border-subtle)',
-        display: 'flex',
-        gap: 8,
-        flexWrap: 'wrap',
-        alignItems: 'center'
-      }}
-    >
-      <select
-        aria-label="Avatar"
-        value={emoji}
-        onChange={(e) => setEmoji(e.target.value)}
-        className="pepper-input"
-        style={{ minWidth: 66, flex: '0 0 auto', padding: '9px 10px' }}
-      >
-        <option value="🚀">🚀</option>
-        <option value="🦄">🦄</option>
-        <option value="🐼">🐼</option>
-        <option value="🤖">🤖</option>
-        <option value="🐉">🐉</option>
-      </select>
-      <input
-        className="pepper-input"
-        style={{ minWidth: 130, padding: '9px 12px', fontSize: '0.88rem' }}
-        placeholder="Add kid name..."
-        value={name}
-        onChange={(e) => setName(e.target.value)}
-      />
-      <input
-        type="number"
-        min="4"
-        max="17"
-        className="pepper-input"
-        style={{ width: 72, minWidth: 72, flex: '0 0 auto', padding: '9px 10px', fontSize: '0.88rem' }}
-        value={age}
-        onChange={(e) => setAge(e.target.value)}
-        aria-label="Kid age"
-      />
-      <button className="btn btn-teal" style={{ padding: '9px 14px', fontSize: '0.84rem' }} type="submit" disabled={saving || !name.trim()}>
-        + Add Kid
-      </button>
-    </form>
   );
 }

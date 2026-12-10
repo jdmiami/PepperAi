@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AI_PROVIDER_LIST,
   AI_PROVIDER_META,
@@ -68,6 +68,9 @@ export function AiAccountsPanel({
   const [testResults, setTestResults] = useState<Partial<Record<AiProviderId, TestAiProviderResponse>>>({});
   const [banner, setBanner] = useState<{ kind: 'ok' | 'warn' | 'err'; text: string } | null>(null);
 
+  const onAiStateChangedRef = useRef(onAiStateChanged);
+  onAiStateChangedRef.current = onAiStateChanged;
+
   const loadProviders = useCallback(async () => {
     try {
       const res = await pepperApi.fetchAiProviders();
@@ -85,11 +88,11 @@ export function AiAccountsPanel({
         }
         return next;
       });
-      onAiStateChanged?.(res.state);
+      onAiStateChangedRef.current?.(res.state);
     } catch {
       // Keep default state gracefully
     }
-  }, [onAiStateChanged]);
+  }, []);
 
   useEffect(() => {
     void loadProviders();
@@ -113,7 +116,7 @@ export function AiAccountsPanel({
 
   const applyStateUpdate = (nextState: AiProvidersState) => {
     setAiState(nextState);
-    onAiStateChanged?.(nextState);
+    onAiStateChangedRef.current?.(nextState);
   };
 
   const handleSaveProvider = async (

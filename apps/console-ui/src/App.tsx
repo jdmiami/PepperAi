@@ -2,13 +2,16 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   AI_PROVIDER_META,
   createDefaultAiProvidersState,
+  createDefaultHouseholdBranding,
   type ActiveSession,
   type AiProvidersState,
   type BootManifest,
   type CatalogItem,
+  type HouseholdBranding,
   type KidProfile
 } from '@pepperai/shared';
 import { pepperApi, type CatalogItemWithPolicy, type DeviceHandshakeResponse } from './api/client';
+import { applyHouseholdBrandingToRoot } from './utils/branding';
 import { BootScreen } from './components/BootScreen';
 import { LoginScreen } from './components/LoginScreen';
 import { ConsoleHome } from './components/ConsoleHome';
@@ -39,6 +42,7 @@ export function App() {
   const [catalog, setCatalog] = useState<CatalogItemWithPolicy[]>([]);
   const [session, setSession] = useState<ActiveSession | null>(null);
   const [aiProviders, setAiProviders] = useState<AiProvidersState>(() => createDefaultAiProvidersState());
+  const [branding, setBranding] = useState<HouseholdBranding>(() => createDefaultHouseholdBranding());
 
   // v0.2 Modals & Parent Gate
   const [storeModalOpen, setStoreModalOpen] = useState(false);
@@ -49,6 +53,11 @@ export function App() {
 
   const { gamepadName } = useConsoleGamepad({});
 
+  // Apply live CSS custom properties (--pepper, --teal) whenever household branding updates
+  useEffect(() => {
+    applyHouseholdBrandingToRoot(branding);
+  }, [branding]);
+
   const refreshAiProviders = useCallback(async () => {
     try {
       const res = await pepperApi.fetchAiProviders();
@@ -58,14 +67,68 @@ export function App() {
     }
   }, []);
 
+  const refreshBranding = useCallback(async () => {
+    try {
+      const res = await pepperApi.fetchBranding();
+      setBranding(res.branding);
+    } catch {
+      // Keep default branding until control plane responds
+    }
+  }, []);
+
+  const refreshHandshake = useCallback(async () => {
+    try {
+      const nextHandshake = await pepperApi.deviceHandshake('dev-living-room');
+      setHandshake(nextHandshake);
+      const nextBranding = nextHandshake.branding ?? nextHandshake.household.branding;
+      if (nextBranding) {
+        setBranding(nextBranding);
+      }
+      if (profile) {
+        const updatedProfile = nextHandshake.profiles.find((p) => p.id === profile.id);
+        if (updatedProfile) {
+          setProfile(updatedProfile);
+        } else {
+          setProfile(null);
+          setScreen((curr) => (curr === 'home' ? 'login' : curr));
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, [profile]);
+
   useEffect(() => {
     void refreshAiProviders();
-  }, [refreshAiProviders]);
+    void refreshBranding();
+  }, [refreshAiProviders, refreshBranding]);
+
+  const handleBrandingChanged = useCallback(
+    (nextBranding: HouseholdBranding, nextHouseholdName?: string) => {
+      setBranding(nextBranding);
+      if (nextHouseholdName) {
+        setHandshake((prev) =>
+          prev
+            ? {
+                ...prev,
+                branding: nextBranding,
+                household: { ...prev.household, name: nextHouseholdName, branding: nextBranding }
+              }
+            : prev
+        );
+      }
+    },
+    []
+  );
 
   const handleBootComplete = useCallback(
     (m: BootManifest, h: DeviceHandshakeResponse) => {
       setManifest(m);
       setHandshake(h);
+      const bootBranding = h.branding ?? h.household.branding;
+      if (bootBranding) {
+        setBranding(bootBranding);
+      }
       setScreen('login');
       void refreshAiProviders();
     },
@@ -165,10 +228,18 @@ export function App() {
   }
 
   if (screen === 'streaming' && profile && session) {
-    return <StreamViewport profile={profile} session={session} onExitSession={handleExitSession} />;
+    return (
+      <StreamViewport
+        profile={profile}
+        session={session}
+        branding={branding}
+        onExitSession={handleExitSession}
+      />
+    );
   }
 
   const activeAiMeta = AI_PROVIDER_META[aiProviders.activeProvider];
+  const consoleMark = (branding.consoleTitle.trim()[0] || 'P').toUpperCase();
 
   return (
     <div className="console-shell">
@@ -189,12 +260,14 @@ export function App() {
               boxShadow: '0 3px 0 var(--pepper-deep)'
             }}
           >
-            P
+            {consoleMark}
           </div>
           <div>
-            <div className="brand-wordmark">PepperAi</div>
+            <div className="brand-wordmark" id="topbar-console-title">
+              {branding.consoleTitle}
+            </div>
             <div className="brand-sub">
-              {manifest ? `Stage 1 RAM Harness v${manifest.version}` : 'AI Console Thin-Client OS'}
+              {manifest ? `${branding.tagline} • v${manifest.version}` : branding.tagline}
             </div>
           </div>
         </div>
@@ -234,7 +307,9 @@ export function App() {
             style={{ padding: '7px 14px', fontSize: '0.84rem' }}
             onClick={() => {
               if (screen === 'parent') {
-                setScreen(profile ? 'home' : 'boot');
+                void refreshHandshake();
+                void refreshBranding();
+                setScreen(profile ? 'home' : handshake ? 'login' : 'boot');
               } else {
                 setParentUnlocked(true);
                 setParentTab('overview');
@@ -250,6 +325,7 @@ export function App() {
       {screen === 'login' && handshake && (
         <LoginScreen
           handshake={handshake}
+          branding={branding}
           onLoggedIn={(prof, items) => {
             setProfile(prof);
             setCatalog(items);
@@ -270,6 +346,7 @@ export function App() {
           profile={profile}
           catalog={catalog}
           aiProviders={aiProviders}
+          branding={branding}
           onRefreshCatalog={refreshCatalog}
           onStartSession={(sess) => {
             setSession(sess);
@@ -296,7 +373,10 @@ export function App() {
       {screen === 'parent' && (
         <ParentDashboard
           initialTab={parentTab}
+          branding={branding}
           onBackToConsole={() => {
+            void refreshHandshake();
+            void refreshBranding();
             if (profile) {
               void refreshCatalog();
               void refreshAiProviders();
@@ -309,6 +389,7 @@ export function App() {
             }
           }}
           onAiStateChanged={setAiProviders}
+          onBrandingChanged={handleBrandingChanged}
           onOpenMiniBrowserModal={(url) => setMiniBrowserUrl(url)}
         />
       )}
@@ -371,10 +452,10 @@ export function App() {
             <span className="kbd">Enter / A</span> Select
           </span>
           <span>
-            <span className="kbd">G</span> Pepper Guide Overlay
+            <span className="kbd">G</span> {branding.mascotName} Guide Overlay
           </span>
         </div>
-        <div>Stateless Netboot Console • Zero Local OS Bloat</div>
+        <div>{branding.consoleTitle} • Stateless Netboot Console • Zero Local OS Bloat</div>
       </footer>
     </div>
   );

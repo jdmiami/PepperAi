@@ -1,6 +1,12 @@
 import { useEffect, useState } from 'react';
-import type { KidProfile, PinSymbol } from '@pepperai/shared';
+import {
+  createDefaultHouseholdBranding,
+  type HouseholdBranding,
+  type KidProfile,
+  type PinSymbol
+} from '@pepperai/shared';
 import { pepperApi, type CatalogItemWithPolicy, type DeviceHandshakeResponse } from '../api/client';
+import { formatHour12 } from '../utils/branding';
 import { PepperMascot } from './PepperMascot';
 
 const SYMBOLS: Array<{ id: PinSymbol; glyph: string; label: string; keyHint: string; color: string }> = [
@@ -18,6 +24,7 @@ const DEMO_PIN_HINTS: Record<string, string> = {
 
 interface LoginScreenProps {
   handshake: DeviceHandshakeResponse;
+  branding?: HouseholdBranding;
   onLoggedIn: (profile: Omit<KidProfile, 'pin'>, catalog: CatalogItemWithPolicy[]) => void;
   onOpenParentDashboard: () => void;
   onOpenMiniBrowser: (url?: string) => void;
@@ -25,10 +32,13 @@ interface LoginScreenProps {
 
 export function LoginScreen({
   handshake,
+  branding,
   onLoggedIn,
   onOpenParentDashboard,
   onOpenMiniBrowser
 }: LoginScreenProps) {
+  const activeBranding =
+    branding ?? handshake.branding ?? handshake.household.branding ?? createDefaultHouseholdBranding();
   const [selected, setSelected] = useState<Omit<KidProfile, 'pin'> | null>(null);
   const [pin, setPin] = useState<PinSymbol[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -76,15 +86,22 @@ export function LoginScreen({
     return () => window.removeEventListener('keydown', onKey);
   });
 
+  const demoHint = selected ? DEMO_PIN_HINTS[selected.id] : undefined;
+
   return (
     <section className="login-stage" aria-label="Household Login">
       <div className="login-hero">
         <PepperMascot mood={selected ? 'excited' : 'happy'} size={selected ? 68 : 96} />
+        <span className="eyebrow-tag" style={{ color: 'var(--teal)' }}>
+          {activeBranding.consoleTitle} • {activeBranding.tagline}
+        </span>
         <h1>Welcome home, {handshake.household.name}!</h1>
         {!selected && (
           <p>
-            You&apos;re online on <strong>{handshake.device.name}</strong>. Pick your avatar and tap your 4-symbol
-            gamepad secret—Pepper will transfer only the files you need next.
+            {activeBranding.welcomeMessage}{' '}
+            <span style={{ color: 'var(--ink-muted)' }}>
+              ({handshake.device.name} • {activeBranding.mascotName} ready)
+            </span>
           </p>
         )}
       </div>
@@ -115,6 +132,11 @@ export function LoginScreen({
                         profile.dailyLimitMinutes - profile.usedMinutesToday
                       )}m left today`}
                 </div>
+                {profile.ageTier !== 'parent' && profile.schedule?.enabled && (
+                  <div className="schedule-mini-pill">
+                    🌙 {formatHour12(profile.schedule.startHour)} – {formatHour12(profile.schedule.endHour)}
+                  </div>
+                )}
               </button>
             ))}
           </div>
@@ -195,7 +217,14 @@ export function LoginScreen({
               color: 'var(--ink-secondary)'
             }}
           >
-            Demo PIN for {selected.name}: <strong style={{ fontFamily: 'var(--font-mono)' }}>{DEMO_PIN_HINTS[selected.id]}</strong>
+            {demoHint ? (
+              <>
+                Demo PIN for {selected.name}:{' '}
+                <strong style={{ fontFamily: 'var(--font-mono)' }}>{demoHint}</strong>
+              </>
+            ) : (
+              <>Tap your 4-symbol gamepad PIN (or use keys 1–4) set in Family &amp; Branding.</>
+            )}
           </div>
         </div>
       )}

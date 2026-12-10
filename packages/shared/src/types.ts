@@ -1,5 +1,7 @@
 export type AgeTier = 'explorer' | 'builder' | 'teen' | 'parent';
 
+export type CatalogCategory = 'play' | 'create' | 'learn' | 'explore';
+
 export type ComputeTier =
   | 'tier0-local'
   | 'tier1-linux-cpu'
@@ -7,6 +9,8 @@ export type ComputeTier =
   | 'tier2-windows-gpu';
 
 export type StreamProtocol = 'local-ram' | 'webrtc-selkies' | 'moonlight-wireguard';
+
+export type CloudProviderId = 'gpuai' | 'fly' | 'homelab' | 'windows-gpu';
 
 export type PinSymbol = 'triangle' | 'circle' | 'square' | 'star';
 
@@ -165,7 +169,7 @@ export interface CatalogItem {
   id: string;
   title: string;
   tagline: string;
-  category: 'play' | 'create' | 'learn' | 'explore';
+  category: CatalogCategory;
   computeTier: ComputeTier;
   guestOs: 'none' | 'linux' | 'windows';
   streamProtocol: StreamProtocol;
@@ -192,13 +196,37 @@ export interface InstallCatalogRequest {
   sourceRef?: string;
   title?: string;
   tagline?: string;
-  category?: CatalogItem['category'];
+  category?: CatalogCategory;
   computeTier?: ComputeTier;
   minAgeTier?: AgeTier;
   launchCommand?: string;
   accentColor?: string;
   kidId?: string;
   isParentInitiated?: boolean;
+}
+
+export interface HouseholdBranding {
+  consoleTitle: string;       // default: 'PepperAi'
+  tagline: string;            // default: 'Kid-Safe Cloud Console'
+  mascotName: string;         // default: 'Pepper'
+  accentColor: string;        // hex e.g. '#FF6B35'
+  secondaryColor: string;     // hex e.g. '#0EA5A4'
+  welcomeMessage: string;     // shown on LoginScreen
+}
+
+export interface BrandingThemePreset {
+  id: string;
+  name: string;
+  description: string;
+  accentColor: string;
+  secondaryColor: string;
+}
+
+export interface PlaytimeSchedule {
+  enabled: boolean;
+  startHour: number;          // 24h local hour (0-23), e.g. 7
+  endHour: number;            // 24h local hour (1-24), e.g. 20
+  weekendBonusMinutes: number;
 }
 
 export interface KidProfile {
@@ -215,6 +243,173 @@ export interface KidProfile {
   approvedAppIds: string[];
   blockedAppIds: string[];
   favoriteTheme: string;
+  schedule?: PlaytimeSchedule;
+  pinnedAppIds?: string[];
+  favoriteCategories?: CatalogCategory[];
+  allowedTiers?: ComputeTier[];
+}
+
+export interface KidProfileUpdateRequest {
+  name?: string;
+  age?: number;
+  ageTier?: AgeTier;
+  avatarEmoji?: string;
+  avatarColor?: string;
+  pinSymbols?: PinSymbol[];
+  pin?: PinSymbol[];
+  dailyLimitMinutes?: number;
+  bedtimeHour?: number;
+  allowedTiers?: ComputeTier[];
+  schedule?: PlaytimeSchedule;
+  pinnedAppIds?: string[];
+  favoriteCategories?: CatalogCategory[];
+  favoriteTheme?: string;
+  approvedAppIds?: string[];
+  blockedAppIds?: string[];
+}
+
+export interface CloudProviderStatus {
+  id: CloudProviderId;
+  name: string;
+  role: string;
+  enabled: boolean;
+  liveMode: boolean; // false = Safe Sandbox ($0), true = Live Provisioning / Real Host
+  configured: boolean;
+  maskedCredential?: string;
+  endpoint?: string; // e.g. https://api.gpu.ai/v1, Homelab Sunshine IP/hostname, Fly app URL
+  webrtcUrl?: string; // e.g. Homelab Selkies/WebRTC URL
+  appName?: string; // e.g. Fly.io app name
+  region?: string; // e.g. iad, ord, us-east-1
+  gpuType?: string; // e.g. rtx-4090, a10g, l4
+  maxPricePerHourUsd?: number;
+  lastTestedAt?: string;
+  lastTestOk?: boolean;
+  lastTestMessage?: string;
+  latencyMs?: number;
+}
+
+export interface CloudProvidersState {
+  providers: Record<CloudProviderId, CloudProviderStatus>;
+  preferHomelabFirst: boolean;
+  autoTerminateMinutes: number;
+}
+
+export interface CloudProviderTestResult {
+  providerId: CloudProviderId;
+  ok: boolean;
+  reachable: boolean;
+  mode: 'live' | 'sandbox';
+  latencyMs: number;
+  message: string;
+  details?: Record<string, string | number | boolean>;
+}
+
+export interface CloudProviderUpdateRequest {
+  enabled?: boolean;
+  liveMode?: boolean;
+  credential?: string;
+  clearCredential?: boolean;
+  endpoint?: string;
+  webrtcUrl?: string;
+  appName?: string;
+  region?: string;
+  gpuType?: string;
+  maxPricePerHourUsd?: number;
+}
+
+export interface CloudProviderMeta {
+  id: CloudProviderId;
+  name: string;
+  shortName: string;
+  role: string;
+  description: string;
+  guestOs: 'linux' | 'windows' | 'hybrid';
+  streamProtocols: StreamProtocol[];
+  computeTiers: ComputeTier[];
+  requiresCredential: boolean;
+  credentialLabel?: string;
+  credentialPlaceholder?: string;
+  defaultEndpoint?: string;
+  defaultAppName?: string;
+  defaultRegion?: string;
+  defaultGpuType?: string;
+  defaultMaxPricePerHourUsd?: number;
+  estimatedHourlyRange: string;
+  portalUrl?: string;
+  portalLabel?: string;
+  accentColor: string;
+  badgeLabel: string;
+  supportsSuspendResume: boolean;
+  supportsWebRtcUrl?: boolean;
+  supportsAppName?: boolean;
+  supportsRegion?: boolean;
+  supportsGpuType?: boolean;
+  gpuOptions?: Array<{ id: string; label: string; note?: string }>;
+  regionOptions?: Array<{ id: string; label: string }>;
+}
+
+export interface HarnessStreamLaunchPayload {
+  sessionId: string;
+  protocol: StreamProtocol;
+  host: string;
+  port: number;
+  appTitle: string;
+  sunshinePin?: string;
+  wgConfigB64?: string;
+  codec: 'h264' | 'hevc';
+  fps: number;
+  resolution: string;
+  bitrateKbps: number;
+  hwaccel: 'vaapi' | 'auto';
+  liveStreamUrl?: string;
+}
+
+export interface HarnessActiveStreamState {
+  sessionId: string;
+  protocol: StreamProtocol;
+  host: string;
+  appTitle: string;
+  pid: number | null;
+  binary: string | null;
+  wireguardActive: boolean;
+  startedAtUnix: number;
+  commandPreview: string;
+}
+
+export interface HarnessStatusSnapshot {
+  deviceId: string;
+  controlPlaneUrl: string;
+  online: boolean;
+  latencyMs: number | null;
+  bootMode: string;
+  cpuCores: number;
+  cpuModel: string;
+  memoryTotalMb: number;
+  interfaces: string[];
+  hydratedModuleCount: number;
+  guiKioskAvailable: boolean;
+  stage1Profile: 'gui' | 'headless';
+  moonlightAvailable: boolean;
+  moonlightBinary: string | null;
+  wireguardAvailable: boolean;
+  activeStream: HarnessActiveStreamState | null;
+}
+
+export interface HarnessStreamLaunchResult {
+  sessionId?: string;
+  protocol: StreamProtocol;
+  launchedNative: boolean;
+  wireguardActive?: boolean;
+  pid?: number | null;
+  binary?: string | null;
+  commandPreview: string;
+  note: string;
+}
+
+export interface HarnessStreamStopResult {
+  stopped: boolean;
+  wireguardDeactivated: boolean;
+  note?: string;
 }
 
 export interface PairedDevice {
@@ -243,7 +438,7 @@ export interface PendingApproval {
 }
 
 export interface ProviderConfigSummary {
-  id: 'gpuai' | 'windows-gpu' | 'linux-cpu' | 'homelab';
+  id: 'gpuai' | 'fly' | 'windows-gpu' | 'linux-cpu' | 'homelab';
   name: string;
   guestOs: 'linux' | 'windows' | 'hybrid';
   configured: boolean;
@@ -289,7 +484,7 @@ export interface ActiveSession {
   computeTier: ComputeTier;
   guestOs: 'none' | 'linux' | 'windows';
   streamProtocol: StreamProtocol;
-  providerId: 'local' | 'gpuai' | 'windows-gpu' | 'linux-cpu' | 'homelab';
+  providerId: 'local' | 'gpuai' | 'fly' | 'windows-gpu' | 'linux-cpu' | 'homelab';
   providerInstanceId: string;
   status: 'hydrating' | 'ready' | 'streaming' | 'suspending' | 'suspended' | 'ended';
   startedAt: string;
@@ -309,6 +504,8 @@ export interface ActiveSession {
     host?: string;
     port?: number;
     wireguardPeer?: string;
+    wireguardConfigB64?: string;
+    sunshinePin?: string;
     fpsTarget: number;
     resolution: string;
     latencyMs: number;
@@ -356,6 +553,9 @@ export interface ActivityLogEntry {
     | 'vm-lifecycle'
     | 'app-install'
     | 'ai-config'
+    | 'cloud-config'
+    | 'branding'
+    | 'profile'
     | 'vault';
   summary: string;
   computeTier?: ComputeTier;
@@ -369,6 +569,8 @@ export interface HouseholdState {
   monthlyBudgetCapUsd: number;
   monthlySpendUsd: number;
   llmProvider: string;
+  branding: HouseholdBranding;
+  cloudProviders: CloudProvidersState;
   profiles: KidProfile[];
   devices: PairedDevice[];
   pendingApprovals: PendingApproval[];

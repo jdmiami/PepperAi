@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   maskApiKey,
   type AiProviderId,
+  type CloudProviderId,
   type VaultCredentialEntry,
   type VaultEntryKind,
   type VaultUnlockedSecret
@@ -15,6 +16,13 @@ const PROVIDER_ENV_VARS: Partial<Record<AiProviderId, string>> = {
   gemini: 'GEMINI_API_KEY',
   anthropic: 'ANTHROPIC_API_KEY',
   custom: 'PEPPER_CUSTOM_API_KEY'
+};
+
+const CLOUD_CREDENTIAL_ENV_VARS: Record<CloudProviderId, readonly string[]> = {
+  gpuai: ['GPUAI_API_KEY'],
+  fly: ['FLY_API_TOKEN', 'HETZNER_API_TOKEN'],
+  homelab: ['PEPPER_HOMELAB_SUNSHINE_PIN'],
+  'windows-gpu': ['TENSORDOCK_API_KEY', 'AWS_ACCESS_KEY_ID']
 };
 
 const VAULT_TOKEN_TTL_MS = 30 * 60 * 1000; // 30 minutes
@@ -49,6 +57,7 @@ interface StoredVaultRecord {
 interface SecretsFileSchema {
   version: 1;
   providerKeys: Partial<Record<AiProviderId, string>>;
+  cloudCredentials: Partial<Record<CloudProviderId, string>>;
   vaultAuth?: StoredVaultAuth;
   vaultEntries: StoredVaultRecord[];
 }
@@ -78,14 +87,16 @@ function createEmptySecrets(): SecretsFileSchema {
   return {
     version: 1,
     providerKeys: {},
+    cloudCredentials: {},
     vaultEntries: []
   };
 }
 
 /**
  * Isolated secret persistence for PepperAi Control Plane.
- * - Stores provider API keys, scrypt-hashed parent vault auth, and AES-256-GCM
- *   encrypted vault entries ONLY in `secrets.json` (chmod 0o600).
+ * - Stores AI provider API keys, cloud VM provider credentials, scrypt-hashed
+ *   parent vault auth, and AES-256-GCM encrypted vault entries ONLY in
+ *   `secrets.json` (chmod 0o600).
  * - Never writes raw secrets into `state.json`.
  */
 export class SecretsStore {
@@ -106,6 +117,10 @@ export class SecretsStore {
           providerKeys:
             parsed.providerKeys && typeof parsed.providerKeys === 'object'
               ? { ...parsed.providerKeys }
+              : {},
+          cloudCredentials:
+            parsed.cloudCredentials && typeof parsed.cloudCredentials === 'object'
+              ? { ...parsed.cloudCredentials }
               : {},
           vaultAuth: parsed.vaultAuth,
           vaultEntries: Array.isArray(parsed.vaultEntries) ? parsed.vaultEntries : []
@@ -131,7 +146,7 @@ export class SecretsStore {
   }
 
   // =========================================================================
-  // Provider API Keys (UI-stored key takes precedence; env var as fallback)
+  // AI Provider API Keys (UI-stored key takes precedence; env var as fallback)
   // =========================================================================
   getProviderKey(providerId: AiProviderId): string | undefined {
     const stored = this.data.providerKeys[providerId]?.trim();
@@ -178,6 +193,58 @@ export class SecretsStore {
   getMaskedProviderKey(providerId: AiProviderId): string | undefined {
     const key = this.getProviderKey(providerId);
     return key ? maskApiKey(key) : undefined;
+  }
+
+  // =========================================================================
+  // Cloud VM & Homelab Provider Credentials (UI-stored takes precedence; env fallback)
+  // =========================================================================
+  getCloudCredential(providerId: CloudProviderId): string | undefined {
+    const stored = this.data.cloudCredentials[providerId]?.trim();
+    if (stored) {
+      return stored;
+    }
+    const envVars = CLOUD_CREDENTIAL_ENV_VARS[providerId];
+    for (const envVar of envVars) {
+      const fromEnv = process.env[envVar]?.trim();
+      if (fromEnv) {
+        return fromEnv;
+      }
+    }
+    return undefined;
+  }
+
+  getCloudCredentialSource(providerId: CloudProviderId): 'stored' | 'env' | 'none' {
+    if (this.data.cloudCredentials[providerId]?.trim()) {
+      return 'stored';
+    }
+    const envVars = CLOUD_CREDENTIAL_ENV_VARS[providerId];
+    for (const envVar of envVars) {
+      if (process.env[envVar]?.trim()) {
+        return 'env';
+      }
+    }
+    return 'none';
+  }
+
+  setCloudCredential(providerId: CloudProviderId, rawCredential: string): string {
+    const trimmed = rawCredential.trim();
+    if (!trimmed) {
+      this.clearCloudCredential(providerId);
+      return '';
+    }
+    this.data.cloudCredentials[providerId] = trimmed;
+    this.save();
+    return maskApiKey(trimmed);
+  }
+
+  clearCloudCredential(providerId: CloudProviderId): void {
+    delete this.data.cloudCredentials[providerId];
+    this.save();
+  }
+
+  getMaskedCloudCredential(providerId: CloudProviderId): string | undefined {
+    const cred = this.getCloudCredential(providerId);
+    return cred ? maskApiKey(cred) : undefined;
   }
 
   // =========================================================================
